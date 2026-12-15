@@ -179,13 +179,18 @@ class UsageRepository(
         }
 
         // Histórico local: acumula el snapshot de este refresh (con desglose
-        // por modelo semanal, Feature C REQ-120/122).
-        runCatching {
+        // por modelo semanal, Feature C REQ-120/122). `record()` devuelve la
+        // lista ya actualizada y se reusa abajo: antes `updateWeeklyAnchor` y
+        // `checkPaceAlerts` hacían cada uno su propio `load()`, o sea tres
+        // parseos del JSON completo por ciclo.
+        val snapshots = runCatching {
             historyStore.record(
                 data.sessionPercent,
                 data.weeklyPercent,
                 models = data.weeklyModels.associate { it.model to it.percent },
             )
+        }.getOrElse {
+            runCatching { historyStore.load() }.getOrDefault(emptyList())
         }
 
         // Ancla semanal automática (Feature D, issue #15): si la fuente no
@@ -193,7 +198,7 @@ class UsageRepository(
         // real del histórico y se persiste. El override de la fuente real
         // siempre gana (REQ-032).
         runCatching {
-            updateWeeklyAnchor(data)
+            updateWeeklyAnchor(data, snapshots)
         }
 
         // Alertas de umbral — solo si el usuario las activó.
@@ -201,7 +206,7 @@ class UsageRepository(
             runCatching {
                 checkWeeklyThreshold(data)
                 checkSessionThreshold(data)
-                checkPaceAlerts()
+                checkPaceAlerts(snapshots)
             }
         }
 
@@ -217,8 +222,7 @@ class UsageRepository(
      * período cruza 100% antes del reset. Una sola vez por período (guard en
      * prefs con el `start` del período notificado).
      */
-    private fun checkPaceAlerts() {
-        val snapshots = historyStore.load()
+    private fun checkPaceAlerts(snapshots: List<UsageSnapshot>) {
 
         fun check(period: HistoryPeriod, lastKey: String, titleRes: Int, notificationId: Int) {
             // Sin ancla real no se puede calcular el inicio del período: saltear
@@ -266,9 +270,9 @@ class UsageRepository(
      * valor real manda y aquí no se toca nada (REQ-032). Si la detección
      * encuentra un reset más reciente que el guardado, actualiza el prefs.
      */
-    private fun updateWeeklyAnchor(data: UsageData) {
+    private fun updateWeeklyAnchor(data: UsageData, snapshots: List<UsageSnapshot>) {
         if (data.weeklyResetAt != null) return
-        val detected = detectWeeklyReset(historyStore.load()) ?: return
+        val detected = detectWeeklyReset(snapshots) ?: return
         val saved = prefs.getLong(PrefsKeys.WEEKLY_RESET_ANCHOR, 0L)
         if (detected > saved) {
             prefs.edit().putLong(PrefsKeys.WEEKLY_RESET_ANCHOR, detected).apply()

@@ -129,7 +129,7 @@ class UsageViewModel(
     val download: StateFlow<DownloadState> = _download
 
     /** Histórico de consumo acumulado localmente (snapshots + reset semanal). */
-    private val _history = MutableStateFlow(loadHistory())
+    private val _history = MutableStateFlow(HistoryState())
     val history: StateFlow<HistoryState> = _history
 
     private val _showAuthSetup = MutableStateFlow(false)
@@ -170,14 +170,31 @@ class UsageViewModel(
 
     private var accountsFetchJob: Job? = null
 
+    /** Timestamp del último fetch de la comparativa (TTL anti-martilleo). */
+    private var accountUsagesFetchedAt: Long = 0L
+
     private var refreshJob: Job? = null
 
     private var downloadJob: Job? = null
 
     init {
+        loadHistory()
         if (repository.hasAuth()) refresh()
         refreshAccountUsages()
         checkForUpdate()
+    }
+
+    /**
+     * Carga el histórico FUERA del hilo principal. Parsear 600 snapshots
+     * (~90 KB de JSON) en el constructor costaba +270 ms de cold start
+     * (auditoría 2026-12, H1); el store cachea, así que las cargas
+     * posteriores son O(1).
+     */
+    private fun loadHistory() {
+        viewModelScope.launch {
+            val snapshots = withContext(ioDispatcher) { repository.historySnapshots() }
+            _history.value = HistoryState(snapshots = snapshots, weeklyResetAt = null)
+        }
     }
 
     /** Guarda la cookie de sesión como método de autenticación. */
@@ -302,28 +319,33 @@ class UsageViewModel(
                 // cookie al inicio del refresh; propagarlo al banner aunque el
                 // fetch falle (p. ej. tras renovar la cookie).
                 _cookieExpiry.value = repository.cookieExpiryStatus()
-                _uiState.value = result.fold(
-                    onSuccess = { data ->
-                        // El pipeline ya guardó widget, notif e histórico; la UI
-                        // recarga los snapshots desde el store.
-                        val history = HistoryState(
+                val data = result.getOrNull()
+                _uiState.value = if (data != null) {
+                    // El pipeline ya guardó widget, notif e histórico; la UI
+                    // recarga snapshots y recalcula proyecciones FUERA del hilo
+                    // principal (eran 5 ms de parseo + proyecciones por refresh
+                    // en Main con el histórico lleno).
+                    val (history, projections) = withContext(ioDispatcher) {
+                        val h = HistoryState(
                             snapshots = repository.historySnapshots(),
                             weeklyResetAt = data.weeklyResetAt
                                 ?: repository.detectedWeeklyAnchor()?.let(Instant::ofEpochMilli),
                             sessionResetAt = data.sessionResetAt,
                         )
-                        _history.value = history
-                        val (weekly, session) = computeProjections(history)
-                        UiState.Success(
-                            data,
-                            cookieStored = true,
-                            lastUpdated = repository.lastUpdated(),
-                            weeklyProjection = weekly,
-                            sessionProjection = session,
-                        )
-                    },
-                    onFailure = { e -> UiState.Error(e as? UsageError ?: UsageError.Network(e.message ?: "")) },
-                )
+                        h to computeProjections(h)
+                    }
+                    _history.value = history
+                    UiState.Success(
+                        data,
+                        cookieStored = true,
+                        lastUpdated = repository.lastUpdated(),
+                        weeklyProjection = projections.first,
+                        sessionProjection = projections.second,
+                    )
+                } else {
+                    val e = result.exceptionOrNull()
+                    UiState.Error(e as? UsageError ?: UsageError.Network(e?.message ?: ""))
+                }
             } catch (e: CancellationException) {
                 // Cancelacion deliberada (refreshJob?.cancel() antes de uno
                 // nuevo): relanzar, no convertirla en un Error de UI.
@@ -420,8 +442,10 @@ class UsageViewModel(
         return true
     }
 
-    /** JSON de exportación del historial actual (Feature B). */
-    fun exportSnapshots(): String = UsageHistoryStore.encodeSnapshots(repository.historySnapshots())
+    /** JSON de exportación del historial actual (Feature B). Fuera del hilo principal. */
+    suspend fun exportSnapshots(): String = withContext(ioDispatcher) {
+        UsageHistoryStore.encodeSnapshots(repository.historySnapshots())
+    }
 
     // ── Multi-cuenta (Feature A lote 2, issue #25) ──
 
@@ -436,7 +460,7 @@ class UsageViewModel(
         if (store.activeId() == before) return
         _activeAccountId.value = id
         refresh()
-        refreshAccountUsages()
+        refreshAccountUsages(force = true)
     }
 
     /** Agrega una cuenta API key; queda activa y dispara refresh (REQ-102/106). */
@@ -445,7 +469,7 @@ class UsageViewModel(
         _accounts.value = accountStore.list()
         _activeAccountId.value = created.id
         refresh()
-        refreshAccountUsages()
+        refreshAccountUsages(force = true)
         return created
     }
 
@@ -453,7 +477,7 @@ class UsageViewModel(
     fun renameAccount(id: String, label: String) {
         accountStore.rename(id, label)
         _accounts.value = accountStore.list()
-        refreshAccountUsages()
+        refreshAccountUsages(force = true)
     }
 
     /** Elimina una cuenta; si era la activa, reasigna y refresca. */
@@ -463,7 +487,7 @@ class UsageViewModel(
         _accounts.value = store.list()
         _activeAccountId.value = store.activeId()
         if (store.activeId() != null) refresh()
-        refreshAccountUsages()
+        refreshAccountUsages(force = true)
     }
 
     /**
@@ -473,15 +497,22 @@ class UsageViewModel(
      * red) no afecta a las demas. Cancela el fetch anterior para que los
      * cambios de cuentas rapidos no se pisen. No-op con menos de 2 cuentas.
      */
-    fun refreshAccountUsages() {
+    fun refreshAccountUsages(force: Boolean = false) {
         val store = accountStore
         val accounts = store.list()
         val activeId = store.activeId()
         if (!showAccountsComparison(accounts)) {
             accountsFetchJob?.cancel()
             _accountUsages.value = emptyList()
+            accountUsagesFetchedAt = 0L
             return
         }
+        // TTL: la comparativa no debe disparar una request por cuenta cada vez
+        // que el usuario abre la app (el VM se recrea en cada arranque en frío).
+        val fresh = accountUsagesFetchedAt > 0 &&
+            System.currentTimeMillis() - accountUsagesFetchedAt < ACCOUNT_USAGE_TTL_MS &&
+            _accountUsages.value.isNotEmpty()
+        if (!force && fresh) return
         accountsFetchJob?.cancel()
         _accountUsages.value = accountUsageList(accounts, emptyMap(), activeId)
         accountsFetchJob = viewModelScope.launch {
@@ -502,6 +533,7 @@ class UsageViewModel(
                 }.getOrElse { e -> failureState(e) }
                 _accountUsages.value = _accountUsages.value.withState(account.id, state)
             }
+            accountUsagesFetchedAt = System.currentTimeMillis()
         }
     }
 
@@ -606,11 +638,6 @@ class UsageViewModel(
             ?.let { name -> AppLanguage.entries.firstOrNull { it.name == name } }
             ?: AppLanguage.System
 
-    private fun loadHistory(): HistoryState = HistoryState(
-        snapshots = repository.historySnapshots(),
-        weeklyResetAt = null,
-    )
-
     /**
      * Calcula las proyecciones de agotamiento (issue #54) para semana y
      * sesion a partir del historico. Devuelve null si hay datos insuficientes
@@ -639,6 +666,9 @@ class UsageViewModel(
     val appVersion: String = updateRepository.currentVersion()
 
     companion object {
+        /** TTL de la comparativa multi-cuenta: no refetchear en cada arranque. */
+        const val ACCOUNT_USAGE_TTL_MS = 10 * 60_000L
+
         fun factory(context: Context): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")

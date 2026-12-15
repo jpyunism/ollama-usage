@@ -142,4 +142,81 @@ class UsageHistoryStoreTest {
         val parsed = UsageHistoryStore.parseSnapshots(UsageHistoryStore.encodeSnapshots(snapshots))
         assertEquals(snapshots, parsed)
     }
+
+    /** FakePrefs que cuenta cuántas veces se lee el JSON del histórico. */
+    private class CountingPrefs(private val key: String) : android.content.SharedPreferences by FakePrefs() {
+        var reads = 0
+            private set
+        private val map = mutableMapOf<String, Any?>(key to "[{\"t\":1000,\"s\":10.0,\"w\":20.0}]")
+
+        override fun getString(key: String, defValue: String?): String? {
+            if (key == this.key) reads++
+            return map[key] as? String ?: defValue
+        }
+
+        override fun contains(key: String): Boolean = map.containsKey(key)
+    }
+
+    @Test
+    fun `load parsea una sola vez por instancia (cache en memoria)`() {
+        val prefs = CountingPrefs(UsageHistoryStore.KEY_HISTORY)
+        val s = UsageHistoryStore(prefs)
+
+        assertEquals(1, s.load().size)
+        assertEquals(1, s.load().size)
+        repeat(5) { s.load() }
+
+        // Una sola lectura del prefs: el resto sale del cache en memoria.
+        assertEquals(1, prefs.reads)
+    }
+
+    @Test
+    fun `record actualiza el cache sin volver a parsear`() {
+        val prefs = CountingPrefs(UsageHistoryStore.KEY_HISTORY)
+        var t = 10_000L
+        val s = UsageHistoryStore(prefs, now = { t })
+
+        s.load()
+        t += 60_000
+        val recorded = s.record(50.0, 60.0)
+
+        assertEquals(2, recorded.size)
+        assertEquals(recorded, s.load())
+        assertEquals(1, prefs.reads)
+    }
+
+    @Test
+    fun `migra el historico del prefs legacy al dedicado y lo borra`() {
+        val legacy = FakePrefs()
+        val raw = UsageHistoryStore.encodeSnapshots(listOf(UsageSnapshot(7L, 1.0, 2.0)))
+        legacy.edit().putString(UsageHistoryStore.KEY_HISTORY, raw).apply()
+
+        val target = FakePrefs()
+        val s = UsageHistoryStore(target, legacyPrefs = legacy)
+
+        val loaded = s.load()
+        assertEquals(1, loaded.size)
+        assertEquals(7L, loaded.first().timestampMillis)
+        // Quedó copiado al prefs nuevo y borrado del legacy.
+        assertEquals(raw, target.getString(UsageHistoryStore.KEY_HISTORY, null))
+        assertTrue(legacy.getString(UsageHistoryStore.KEY_HISTORY, null) == null)
+    }
+
+    @Test
+    fun `no pisa el historico nuevo si ya existe`() {
+        val legacy = FakePrefs()
+        legacy.edit().putString(
+            UsageHistoryStore.KEY_HISTORY,
+            UsageHistoryStore.encodeSnapshots(listOf(UsageSnapshot(1L, 1.0, 1.0))),
+        ).apply()
+
+        val target = FakePrefs()
+        target.edit().putString(
+            UsageHistoryStore.KEY_HISTORY,
+            UsageHistoryStore.encodeSnapshots(listOf(UsageSnapshot(2L, 5.0, 5.0))),
+        ).apply()
+
+        val loaded = UsageHistoryStore(target, legacyPrefs = legacy).load()
+        assertEquals(2L, loaded.first().timestampMillis)
+    }
 }

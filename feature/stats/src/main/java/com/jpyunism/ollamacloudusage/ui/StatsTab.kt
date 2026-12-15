@@ -4,7 +4,6 @@ import com.jpyunism.ollamacloudusage.core.ui.R
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -40,7 +39,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -58,13 +56,15 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.jpyunism.ollamacloudusage.CurrentPeriod
 import com.jpyunism.ollamacloudusage.HistoryPeriod
 import com.jpyunism.ollamacloudusage.HistoryState
+import com.jpyunism.ollamacloudusage.HistorySummary
 import com.jpyunism.ollamacloudusage.PeriodBar
-import com.jpyunism.ollamacloudusage.CurrentPeriod
 import com.jpyunism.ollamacloudusage.UsageSnapshot
 import com.jpyunism.ollamacloudusage.comparisonSeries
 import com.jpyunism.ollamacloudusage.currentPeriod
+import com.jpyunism.ollamacloudusage.decimateSnapshots
 import com.jpyunism.ollamacloudusage.fallbackResetAnchor
 import com.jpyunism.ollamacloudusage.formatPercent
 import com.jpyunism.ollamacloudusage.nearestSnapshot
@@ -75,9 +75,29 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 private val CHART_HEIGHT = 220.dp
 private val Y_LABELS = listOf(0.0, 50.0, 100.0)
+
+/** Puntos máximos que se dibujan en el gráfico de línea (la serie se decima). */
+private const val MAX_CHART_POINTS = 180
+
+/** Por encima de este número de puntos no se dibuja un círculo por punto. */
+private const val MAX_POINTS_FOR_DOTS = 90
+
+/**
+ * Formateadores cacheados por locale: `DateTimeFormatter.ofPattern` compila el
+ * patrón en cada llamada, y los gráficos lo hacían por barra y por frame.
+ */
+private val DAY_FORMATTERS = ConcurrentHashMap<Locale, DateTimeFormatter>()
+private val DATE_TIME_FORMATTERS = ConcurrentHashMap<Locale, DateTimeFormatter>()
+
+private fun dayFormatter(locale: Locale): DateTimeFormatter =
+    DAY_FORMATTERS.getOrPut(locale) { DateTimeFormatter.ofPattern("d MMM", locale) }
+
+private fun dateTimeFormatter(locale: Locale): DateTimeFormatter =
+    DATE_TIME_FORMATTERS.getOrPut(locale) { DateTimeFormatter.ofPattern("d MMM, HH:mm", locale) }
 
 /** Saver para [UsageSnapshot] (no Bundle-serializable por su Map<String, Double>). */
 private val UsageSnapshotSaver: Saver<UsageSnapshot?, Any> = Saver(
@@ -97,6 +117,56 @@ private val UsageSnapshotSaver: Saver<UsageSnapshot?, Any> = Saver(
     },
 )
 
+/**
+ * Todo lo que Estadísticas deriva del histórico, ya calculado.
+ * Se computa dentro de un `remember`: antes corría en CADA recomposición
+ * (medido: 40.8 % de frames janky al scrollear con 600 snapshots).
+ */
+private class StatsBlock(
+    val summary: HistorySummary,
+    val markers: List<Long>,
+    val current: CurrentPeriod?,
+    val comparisonPrev: List<Pair<Double, Double>>,
+    val bars: List<PeriodBar>,
+)
+
+private fun selectorFor(period: HistoryPeriod): (UsageSnapshot) -> Double =
+    if (period == HistoryPeriod.WEEK) {
+        { s: UsageSnapshot -> s.weeklyPercent }
+    } else {
+        { s: UsageSnapshot -> s.sessionPercent }
+    }
+
+/**
+ * Única pasada de cálculo. `selector` debe venir memorizado por período: si se
+ * recrea en cada composición, invalida el `remember` que envuelve a esta
+ * función y el trabajo se repite igual que antes.
+ */
+private fun computeStats(
+    snapshots: List<UsageSnapshot>,
+    period: HistoryPeriod,
+    resetAnchor: Long?,
+    weeklyReset: Long?,
+    now: Long,
+    selector: (UsageSnapshot) -> Double,
+): StatsBlock {
+    // Si la fuente no entrega el reset (p.ej. método API key), se sintetiza el
+    // ancla: semana = próximo domingo 21:00 CLT, sesión = ventana móvil 24 h.
+    val anchor = resetAnchor ?: fallbackResetAnchor(period, now)
+    val (_, cmpPrev) = if (period == HistoryPeriod.WEEK && weeklyReset != null) {
+        comparisonSeries(snapshots, period, weeklyReset, now)
+    } else {
+        emptyList<Pair<Double, Double>>() to emptyList()
+    }
+    return StatsBlock(
+        summary = summarize(snapshots, period, anchor, now, selector),
+        markers = resetMarkers(snapshots, period, resetAnchor),
+        current = currentPeriod(snapshots, period, anchor, now, selector),
+        comparisonPrev = cmpPrev,
+        bars = periodBars(snapshots, period, weeklyReset, now, selector),
+    )
+}
+
 @Composable
 fun StatsTab(history: HistoryState, isRefreshing: Boolean = false, onRefresh: () -> Unit = {}) {
     val snapshots = history.snapshots
@@ -115,17 +185,17 @@ fun StatsTab(history: HistoryState, isRefreshing: Boolean = false, onRefresh: ()
     val weeklyReset = history.weeklyResetAt?.toEpochMilli()
     val sessionReset = history.sessionResetAt?.toEpochMilli()
     val resetAnchor = if (period == HistoryPeriod.WEEK) weeklyReset else sessionReset
-    val selector: (UsageSnapshot) -> Double = { s ->
-        if (period == HistoryPeriod.WEEK) s.weeklyPercent else s.sessionPercent
+    // Memorizado por período: un lambda nuevo en cada composición rompería el
+    // remember de abajo (y reiniciaría el pointerInput del gráfico).
+    val selector = remember(period) { selectorFor(period) }
+
+    // "Ahora" con tick de 1 min: estable entre recomposiciones y sin congelar
+    // los textos de reset.
+    val now = rememberNow()
+    val stats = remember(snapshots, period, weeklyReset, sessionReset, now) {
+        computeStats(snapshots, period, resetAnchor, weeklyReset, now, selector)
     }
 
-    val now = System.currentTimeMillis()
-    // Si la fuente no entrega el reset (p.ej. método API key), se sintetiza
-    // el ancla: semana = próximo domingo 21:00 CLT, sesión = ventana móvil 24 h.
-    val anchor = resetAnchor ?: fallbackResetAnchor(period, now)
-    val summary = summarize(snapshots, period, anchor, now, selector)
-    val markers = resetMarkers(snapshots, period, resetAnchor)
-    val current = currentPeriod(snapshots, period, anchor, now, selector)
     // Feature D (#18): comparativa semana anterior, default ON; solo WEEK.
     var showComparison by rememberSaveable { mutableStateOf(true) }
     // La comparativa requiere un ancla de reset REAL (cookie/scraper). Con API
@@ -133,12 +203,7 @@ fun StatsTab(history: HistoryState, isRefreshing: Boolean = false, onRefresh: ()
     // un domingo 21:00, pero el reset detectado de verdad (Feature D #15) se
     // persiste como ancla semanal en `weeklyReset`. Si tampoco hay ancla real,
     // la comparativa no se puede calcular y se muestra un hint (issue #80).
-    val cmpAnchor = weeklyReset
-    val (cmpCurrent, cmpPrev) = if (period == HistoryPeriod.WEEK && cmpAnchor != null) {
-        comparisonSeries(snapshots, period, cmpAnchor, now)
-    } else {
-        emptyList<Pair<Double, Double>>() to emptyList()
-    }
+    val cmpPrev = stats.comparisonPrev
     val comparison = if (showComparison && cmpPrev.size >= 2) cmpPrev else null
     val comparisonUnavailable = period == HistoryPeriod.WEEK && weeklyReset == null
 
@@ -177,11 +242,11 @@ fun StatsTab(history: HistoryState, isRefreshing: Boolean = false, onRefresh: ()
                 UsageChart(
                     snapshots = snapshots,
                     selector = selector,
-                    markers = markers,
-                    current = current,
+                    markers = stats.markers,
+                    current = stats.current,
                     comparison = comparison,
                 )
-                current?.let { cp ->
+                stats.current?.let { cp ->
                     val idealLabel = stringResource(R.string.stats_ideal)
                     val projLabel = cp.projection?.let {
                         stringResource(R.string.stats_projection, formatPercent(it.toPercent))
@@ -235,8 +300,7 @@ fun StatsTab(history: HistoryState, isRefreshing: Boolean = false, onRefresh: ()
                     style = MaterialTheme.typography.titleMedium,
                 )
                 Spacer(Modifier.height(12.dp))
-                val bars = periodBars(snapshots, period, weeklyReset, now, selector)
-                PeriodBarsChart(bars = bars)
+                PeriodBarsChart(bars = stats.bars)
             }
         }
 
@@ -244,7 +308,7 @@ fun StatsTab(history: HistoryState, isRefreshing: Boolean = false, onRefresh: ()
         // historico no tiene >= 3 snapshots con desglose por modelo.
         ModelTimelineSection(snapshots = snapshots)
 
-        summary.lastClosed?.let { closed ->
+        stats.summary.lastClosed?.let { closed ->
             val label = if (period == HistoryPeriod.WEEK) {
                 stringResource(R.string.stats_week_of, formatDate(closed.start))
             } else {
@@ -254,7 +318,7 @@ fun StatsTab(history: HistoryState, isRefreshing: Boolean = false, onRefresh: ()
                 text = stringResource(R.string.stats_last_closed, label, formatPercent(closed.peakPercent)),
             )
         }
-        summary.current?.let { current ->
+        stats.summary.current?.let { current ->
             val periodLabel = stringResource(
                 if (period == HistoryPeriod.WEEK) R.string.stats_period_week else R.string.stats_period_session,
             ).lowercase()
@@ -262,7 +326,7 @@ fun StatsTab(history: HistoryState, isRefreshing: Boolean = false, onRefresh: ()
                 text = stringResource(R.string.stats_current, formatPercent(current.peakPercent), periodLabel),
             )
         }
-        current?.projection?.let { proj ->
+        stats.current?.projection?.let { proj ->
             SummaryRow(
                 text = stringResource(R.string.stats_projection_summary, formatPercent(proj.toPercent)),
             )
@@ -368,6 +432,10 @@ private fun UsageChart(
     val density = LocalDensity.current
     val comparisonColor = MaterialTheme.colorScheme.onSurfaceVariant
 
+    // Serie decimada para dibujar: 600 puntos en ~1000 px no aportan detalle y
+    // costaban 600 drawCircle + un Path de 600 segmentos por frame.
+    val points = remember(snapshots) { decimateSnapshots(snapshots, MAX_CHART_POINTS) }
+
     // Fin del eje X: último snapshot, o el fin de la proyección si existe.
     val xEnd = current?.projection?.toTimestamp?.coerceAtLeast(snapshots.last().timestampMillis)
         ?: snapshots.last().timestampMillis
@@ -381,13 +449,28 @@ private fun UsageChart(
         )
     }
 
+    val gridPaint = rememberTextPaint(labelColor, 10f)
+    val projectionPaint = rememberTextPaint(projectionColor, 10f, android.graphics.Paint.Align.CENTER)
+    val dangerProjectionPaint = rememberTextPaint(dangerColor, 10f, android.graphics.Paint.Align.CENTER)
+    val tooltipPaint = rememberTextPaint(labelColor, 11f)
+    val markerDash = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 6f)) }
+    val comparisonDash = remember(density) {
+        PathEffect.dashPathEffect(
+            floatArrayOf(with(density) { 6.dp.toPx() }, with(density) { 6.dp.toPx() }),
+        )
+    }
+    val idealDash = comparisonDash
+
     Canvas(
         modifier = Modifier
             .fillMaxWidth()
             .height(CHART_HEIGHT)
-            .pointerInput(snapshots, selector, xEnd) {
+            .pointerInput(points, xEnd) {
                 detectTapGestures { offset ->
-                    tooltip = nearestSnapshot(snapshots, xToTimestamp(offset.x, size.width.toFloat(), snapshots, density, xEndMillis = xEnd))
+                    tooltip = nearestSnapshot(
+                        points,
+                        xToTimestamp(offset.x, size.width.toFloat(), points, density, xEndMillis = xEnd),
+                    )
                 }
             },
     ) {
@@ -399,7 +482,7 @@ private fun UsageChart(
         val chartHeight = chartBottom - chartTop
 
         fun xFor(ts: Long): Float {
-            val first = snapshots.first().timestampMillis
+            val first = points.first().timestampMillis
             val span = (xEnd - first).coerceAtLeast(1L)
             return chartLeft + ((ts - first).toFloat() / span.toFloat()) * chartWidth
         }
@@ -415,10 +498,7 @@ private fun UsageChart(
                 formatPercent(pct),
                 chartLeft - with(density) { 4.dp.toPx() },
                 y + with(density) { 4.dp.toPx() },
-                android.graphics.Paint().apply {
-                    color = labelColor.toArgb()
-                    textSize = with(density) { 10.sp.toPx() }
-                },
+                gridPaint,
             )
         }
 
@@ -430,15 +510,15 @@ private fun UsageChart(
                 Offset(x, chartTop),
                 Offset(x, chartBottom),
                 strokeWidth = 1.5f,
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f)),
+                pathEffect = markerDash,
             )
         }
 
         // Área + línea de la serie
-        if (snapshots.size >= 2) {
+        if (points.size >= 2) {
             val linePath = Path()
             val areaPath = Path()
-            snapshots.forEachIndexed { i, s ->
+            points.forEachIndexed { i, s ->
                 val x = xFor(s.timestampMillis)
                 val y = yFor(selector(s))
                 if (i == 0) {
@@ -450,7 +530,7 @@ private fun UsageChart(
                     areaPath.lineTo(x, y)
                 }
             }
-            areaPath.lineTo(xFor(snapshots.last().timestampMillis), chartBottom)
+            areaPath.lineTo(xFor(points.last().timestampMillis), chartBottom)
             areaPath.close()
 
             drawPath(
@@ -481,20 +561,21 @@ private fun UsageChart(
                 style = Stroke(
                     width = with(density) { 2.dp.toPx() },
                     cap = StrokeCap.Round,
-                    pathEffect = PathEffect.dashPathEffect(
-                        floatArrayOf(with(density) { 6.dp.toPx() }, with(density) { 6.dp.toPx() }),
-                    ),
+                    pathEffect = comparisonDash,
                 ),
             )
         }
 
-        // Puntos de los snapshots
-        snapshots.forEach { s ->
-            drawCircle(
-                color = lineColor,
-                radius = with(density) { 2.5.dp.toPx() },
-                center = Offset(xFor(s.timestampMillis), yFor(selector(s))),
-            )
+        // Puntos: solo si la serie es corta. Con series largas el círculo por
+        // punto no aporta información y cuesta un draw op cada uno.
+        if (points.size <= MAX_POINTS_FOR_DOTS) {
+            points.forEach { s ->
+                drawCircle(
+                    color = lineColor,
+                    radius = with(density) { 2.5.dp.toPx() },
+                    center = Offset(xFor(s.timestampMillis), yFor(selector(s))),
+                )
+            }
         }
 
         // Línea ideal: rampa lineal 0% → 100% del período actual (si hay datos).
@@ -514,7 +595,7 @@ private fun UsageChart(
                     Offset(visibleStartX, yStart),
                     Offset(visibleEndX, yEnd),
                     strokeWidth = with(density) { 1.5.dp.toPx() },
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(with(density) { 6.dp.toPx() }, with(density) { 6.dp.toPx() })),
+                    pathEffect = idealDash,
                 )
             }
         }
@@ -525,7 +606,8 @@ private fun UsageChart(
             val toX = xFor(proj.toTimestamp)
             val fromY = yFor(proj.fromPercent)
             val toY = yFor(proj.toPercent)
-            val projColor2 = if (proj.toPercent > 100) dangerColor else projectionColor
+            val isDanger = proj.toPercent > 100
+            val projColor2 = if (isDanger) dangerColor else projectionColor
             drawLine(
                 projColor2,
                 Offset(fromX, fromY),
@@ -540,11 +622,7 @@ private fun UsageChart(
             )
             // Etiqueta del % proyectado (reubicada si sale del borde derecho).
             val projText = formatPercent(proj.toPercent)
-            val paint = android.graphics.Paint().apply {
-                color = projColor2.toArgb()
-                textSize = with(density) { 10.sp.toPx() }
-                textAlign = android.graphics.Paint.Align.CENTER
-            }
+            val paint = if (isDanger) dangerProjectionPaint else projectionPaint
             val textX = (toX + with(density) { 14.dp.toPx() }).coerceAtMost(chartRight - with(density) { 2.dp.toPx() })
             val textY = (toY - with(density) { 6.dp.toPx() }).coerceAtLeast(chartTop + with(density) { 10.dp.toPx() })
             drawContext.canvas.nativeCanvas.drawText(projText, textX, textY, paint)
@@ -560,11 +638,7 @@ private fun UsageChart(
                 radius = with(density) { 4.dp.toPx() },
                 center = Offset(x, y),
             )
-            val paint = android.graphics.Paint().apply {
-                color = labelColor.toArgb()
-                textSize = with(density) { 11.sp.toPx() }
-            }
-            val textWidth = paint.measureText(tooltipText)
+            val textWidth = tooltipPaint.measureText(tooltipText)
             val bubbleW = textWidth + with(density) { 16.dp.toPx() }
             val bubbleH = with(density) { 22.dp.toPx() }
             val bubbleX = (x - bubbleW / 2).coerceIn(chartLeft, chartRight - bubbleW)
@@ -579,7 +653,7 @@ private fun UsageChart(
                 tooltipText,
                 bubbleX + with(density) { 8.dp.toPx() },
                 bubbleY + bubbleH / 2 + with(density) { 4.dp.toPx() },
-                paint,
+                tooltipPaint,
             )
         }
     }
@@ -613,6 +687,15 @@ private fun PeriodBarsChart(bars: List<PeriodBar>) {
     val inProgressLabel = stringResource(R.string.stats_bars_in_progress)
     val desc = stringResource(R.string.stats_bars_desc)
 
+    // Etiquetas precomputadas: antes se formateaba la fecha por barra y por frame.
+    val labels = remember(bars, inProgressLabel) {
+        bars.map { bar -> if (bar.inProgress) inProgressLabel else formatDate(bar.start) }
+    }
+
+    val gridPaint = rememberTextPaint(labelColor, 10f)
+    val pctPaint = rememberTextPaint(labelColor, 10f, android.graphics.Paint.Align.CENTER)
+    val datePaint = rememberTextPaint(labelColor, 10f, android.graphics.Paint.Align.CENTER)
+
     Canvas(
         modifier = Modifier
             .fillMaxWidth()
@@ -637,10 +720,7 @@ private fun PeriodBarsChart(bars: List<PeriodBar>) {
                 formatPercent(pct),
                 chartLeft - with(density) { 4.dp.toPx() },
                 y + with(density) { 4.dp.toPx() },
-                android.graphics.Paint().apply {
-                    color = labelColor.toArgb()
-                    textSize = with(density) { 10.sp.toPx() }
-                },
+                gridPaint,
             )
         }
 
@@ -659,48 +739,30 @@ private fun PeriodBarsChart(bars: List<PeriodBar>) {
 
             // Barra con esquinas superiores redondeadas
             val top = y.coerceAtLeast(chartTop)
-            val rect = Rect(
-                left = x,
-                top = top,
-                right = x + barWidth,
-                bottom = chartBottom,
-            )
             drawRoundRect(
                 color = barFill,
-                topLeft = rect.topLeft,
-                size = Size(rect.width, rect.height),
+                topLeft = Offset(x, top),
+                size = Size(barWidth, chartBottom - top),
                 cornerRadius = CornerRadius(corner, corner),
             )
 
             // % encima de la barra
             if (showPercentLabels) {
-                val pctText = formatPercent(bar.peakPercent)
-                val paint = android.graphics.Paint().apply {
-                    color = labelColor.toArgb()
-                    textSize = with(density) { 10.sp.toPx() }
-                    textAlign = android.graphics.Paint.Align.CENTER
-                }
                 drawContext.canvas.nativeCanvas.drawText(
-                    pctText,
+                    formatPercent(bar.peakPercent),
                     x + barWidth / 2f,
                     top - with(density) { 4.dp.toPx() },
-                    paint,
+                    pctPaint,
                 )
             }
 
             // Label de fecha (o "En curso") bajo la barra
-            val label = if (bar.inProgress) inProgressLabel else formatDate(bar.start)
             if (showDateLabels || i == 0 || i == bars.lastIndex) {
-                val paint = android.graphics.Paint().apply {
-                    color = labelColor.toArgb()
-                    textSize = with(density) { 10.sp.toPx() }
-                    textAlign = android.graphics.Paint.Align.CENTER
-                }
                 drawContext.canvas.nativeCanvas.drawText(
-                    label,
+                    labels[i],
                     x + barWidth / 2f,
                     chartBottom + with(density) { 14.dp.toPx() },
-                    paint,
+                    datePaint,
                 )
             }
         }
@@ -710,12 +772,13 @@ private fun PeriodBarsChart(bars: List<PeriodBar>) {
 private fun formatDate(ts: Long): String =
     Instant.ofEpochMilli(ts)
         .atZone(ZoneId.systemDefault())
-        .format(DateTimeFormatter.ofPattern("d MMM", Locale.getDefault()))
+        .format(dayFormatter(Locale.getDefault()))
 
 private fun formatDateTime(ts: Long): String =
     Instant.ofEpochMilli(ts)
         .atZone(ZoneId.systemDefault())
-        .format(DateTimeFormatter.ofPattern("d MMM, HH:mm", Locale.getDefault()))
+        .format(dateTimeFormatter(Locale.getDefault()))
+
 /** Leyenda bajo el gráfico: swatch + etiqueta para Ideal y Proyección. */
 @Composable
 private fun ChartLegend(
@@ -783,4 +846,3 @@ private fun LegendItem(color: Color, label: String, dashed: Boolean) {
         )
     }
 }
-

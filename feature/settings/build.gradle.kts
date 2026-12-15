@@ -33,6 +33,13 @@ kotlin {
     }
 }
 
+composeCompiler {
+    // Estabilidad declarada de las clases del modelo (ver M7 del informe):
+    // sin esto, cualquier composable que reciba UsageData/HistoryState/etc.
+    // se recompone siempre.
+    stabilityConfigurationFiles.add(rootProject.layout.projectDirectory.file("compose_stability.conf"))
+}
+
 dependencies {
     implementation(project(":core:model"))
     implementation(project(":core:data"))

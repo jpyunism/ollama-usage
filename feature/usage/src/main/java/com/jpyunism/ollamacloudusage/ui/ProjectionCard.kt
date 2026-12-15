@@ -48,6 +48,7 @@ fun ProjectionCard(
     modifier: Modifier = Modifier,
     resetAt: Instant? = null,
 ) {
+    val now = rememberNow()
     Card(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
@@ -101,7 +102,7 @@ fun ProjectionCard(
                 Text(
                     stringResource(
                         R.string.projection_session_reset,
-                        formatResetDuration(resetAt),
+                        formatResetDuration(resetAt, Instant.ofEpochMilli(now)),
                         formatPercent(percentAtReset),
                     ),
                     style = MaterialTheme.typography.bodySmall,
@@ -139,8 +140,8 @@ private fun formatHours(hours: Double): String {
 }
 
 /** Formatea el tiempo restante hasta el reset (ej. "5 h 30 min"). */
-private fun formatResetDuration(resetAt: Instant): String {
-    val diff = Duration.between(Instant.now(), resetAt)
+private fun formatResetDuration(resetAt: Instant, now: Instant = Instant.now()): String {
+    val diff = Duration.between(now, resetAt)
     return when {
         diff.isNegative || diff.isZero -> "<1 min"
         diff.toMinutes() < 1 -> "<1 min"

@@ -266,6 +266,30 @@ fun modelPercent(snapshot: UsageSnapshot, model: String): Double? =
     snapshot.models?.get(model)
 
 /**
+ * Reduce una serie a lo sumo [maxPoints] puntos conservando el primero y el
+ * último. Para dibujar, 600 puntos en ~1000 px son 1.6 px por punto: el ojo no
+ * distingue el detalle y cada punto extra es un `drawCircle` más por frame
+ * (medido: 40.8 % de frames janky en Estadísticas con 600 snapshots).
+ *
+ * Es un decimado por stride: mantiene la forma de la curva y el orden. Las
+ * series de consumo cambian lento entre snapshots consecutivos, así que no
+ * pierde picos relevantes.
+ */
+fun decimateSnapshots(snapshots: List<UsageSnapshot>, maxPoints: Int): List<UsageSnapshot> {
+    if (maxPoints < 2 || snapshots.size <= maxPoints) return snapshots
+    val stride = (snapshots.size + maxPoints - 1) / maxPoints
+    val sampled = ArrayList<UsageSnapshot>(maxPoints + 1)
+    var i = 0
+    while (i < snapshots.size) {
+        sampled.add(snapshots[i])
+        i += stride
+    }
+    val last = snapshots.last()
+    if (sampled.last().timestampMillis != last.timestampMillis) sampled.add(last)
+    return sampled
+}
+
+/**
  * Ancla de reset sintetizada cuando la fuente de datos no la entrega
  * (método de API key: la API /api/usage no expone resets).
  *

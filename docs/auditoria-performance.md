@@ -177,3 +177,60 @@ El APK incluye `assets/dexopt/baseline.prof`, pero es el que aportan las librer�
 | 5 | M7 + LOW | menos recomposiciones, deuda saldada |
 
 Cada fase entra como `docs/specs/NN-*.md` según `docs/CONVENCIONES.md`, con su criterio de aceptación medido (los números de este documento son la línea base).
+
+---
+
+# Resultados tras la implementación (v0.39.0)
+
+Contratos: `docs/specs/13-optimizacion-historico.md`, `14-optimizacion-render-stats.md`,
+`15-optimizacion-red-build.md`. Todo medido con el mismo método del informe.
+
+| Métrica | Antes | Después | Veredicto |
+|---|---|---|---|
+| Cold start A/B, 600 snapshots vs vacío (debug, emulador) | **+270 ms** | **−4 ms** (1135 → 1131) | ✅ resuelto |
+| Cold start release (instalación limpia) | 743 / 772 / 792 ms | **568 / 502 / 528 ms** | ✅ −29 % |
+| Build sin cambios (9 módulos) | 14 s | **5.6 s** (config cache reutilizado) | ✅ −60 % |
+| `parseSnapshots` por refresh | 4–6 veces | **0** (cache en memoria; 1 por proceso) | ✅ |
+| Scroll Stats 600 snapshots (`gfxinfo`) | 40.8 % janky, p90 89 ms | 36.9–45.8 % janky, p90 89 ms | ⚠️ sin mejora medible |
+
+## Qué se cambió
+
+- **H1/M4/L5/L6** — `UsageHistoryStore` con cache en memoria (un parseo por proceso), histórico en
+  archivo de preferencias propio (`ollama_usage_history`, con migración automática desde el XML de
+  ajustes), una sola carga por refresh (`record()` reusa la lista para el ancla y las alertas),
+  `loadHistory`/`historySnapshots`/`exportSnapshots` fuera del hilo principal y warm-up del cache en
+  un hilo aparte al arrancar. `SecurePrefs.migrateLegacy` sale antes si los ficheros legacy no existen.
+- **H2/M7/L1/L7/L10** — el bloque de cálculo de `StatsTab` vive en un `remember(snapshots, period, …)`;
+  `now` sale de `rememberNow()` (tick de 1 min, compartido por Estadísticas, medidores y proyección);
+  `beyondViewportPageCount = 0`; `selector` memorizado (el `pointerInput` ya no se reinicia);
+  `dynamicColorScheme` memorizado; stability config del compilador Compose con las clases del modelo.
+- **H3** — Paints y `PathEffect` cacheados fuera del `DrawScope` (`rememberTextPaint`), formateadores
+  cacheados por locale, etiquetas de las barras precomputadas, serie decimada a 180 puntos
+  (`decimateSnapshots`) y sin círculo por punto por encima de 90.
+- **M1/M2/M3/L3/L4** — `OllamaApiUsage` pide las tres rutas en paralelo (pool de 2 hilos), cachea el
+  desglose por modelo 3 min y acota cada request; `OllamaUsageScraper` usa el `OkHttpClient`
+  compartido (adiós `Jsoup.connect`), mapea 401/403 a `CookieExpiredException` y compila las regex una
+  vez; `httpClient` con `callTimeout(30s)`; la comparativa de cuentas tiene TTL de 10 min
+  (`refreshAccountUsages(force)`).
+- **M5** — `parallel`, `caching`, `configuration-cache` y `-Xmx4g`.
+
+## Lo que NO se aplicó (y por qué)
+
+- **M6 (baseline profile propio)**: el proyecto no tiene módulo `:baselineprofile` ni un AVD estable
+  para macrobenchmark en este host; generarlo requiere ejecutar el benchmark en un dispositivo y
+  queda como trabajo aparte. El APK sí lleva los perfiles de las librerías.
+- **L2 (recortar el keep de jsoup)**: el ahorro es marginal frente al riesgo de romper el scraping
+  (el core de la app) sin una forma de validarlo contra ollama.com desde CI. Se mantiene el keep.
+- **L8 (`material-icons-extended`)**: R8 ya recorta los iconos no usados; sustituir los que faltan en
+  `material-icons-core` agregaría código propio sin ganancia medible.
+
+## Por qué el jank de Estadísticas no bajó (honestidad sobre la medición)
+
+El trabajo de CPU sí se eliminó (cálculo fuera de la composición, 600 → 180 puntos, cero `Paint`
+por frame), pero el 90 % del jank medido es `Number Slow issue draw commands`: **rasterización en
+GPU de software** (`swiftshader_indirect`, el único emulador headless disponible aquí) del área con
+gradiente + trazos de los tres canvases en cada frame. Con el control (Ajustes, sin gráficos) el
+propio emulador marca 9.4 %, y probar `graphicsLayer()` no movió la aguja. En un dispositivo con GPU
+real ese coste no existe; el criterio de ≤10 % de la ficha 14 queda **no verificado por hardware**,
+no "cumplido".
+

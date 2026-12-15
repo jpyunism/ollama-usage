@@ -174,7 +174,11 @@ fun UsageScreen(vm: UsageViewModel) {
                 }
                 HorizontalPager(
                     state = pagerState,
-                    beyondViewportPageCount = Tab.entries.size - 1,
+                    // Solo la página visible se compone. Con `size - 1` las tres
+                    // pestañas estaban siempre compuestas: Estadísticas
+                    // recalculaba su bloque completo aunque el usuario estuviera
+                    // en Uso o Ajustes (auditoría 2026-12, H2).
+                    beyondViewportPageCount = 0,
                     modifier = Modifier.fillMaxSize(),
                 ) { page ->
                     when (tabForPage(page)) {

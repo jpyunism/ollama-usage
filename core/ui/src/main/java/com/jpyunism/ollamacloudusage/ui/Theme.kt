@@ -7,6 +7,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.runtime.remember
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
@@ -72,11 +73,15 @@ fun OllamaUsageTheme(
     val darkTheme = AppDarkMode.resolveDarkMode(darkMode, isSystemInDarkTheme())
 
     // "Sistema" usa Material You (colores dinámicos) en Android 12+; fallback a Índigo.
-    val colorScheme = when {
-        theme == AppTheme.System && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        darkTheme -> darkScheme(theme.seed)
-        else -> lightScheme(theme.seed)
+    // Memorizado: dynamicXColorScheme lee decenas de colores de recursos del
+    // sistema y se recalculaba en cada recomposición del tema.
+    val colorScheme = remember(theme, darkTheme) {
+        when {
+            theme == AppTheme.System && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+                if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            darkTheme -> darkScheme(theme.seed)
+            else -> lightScheme(theme.seed)
+        }
     }
 
     MaterialTheme(

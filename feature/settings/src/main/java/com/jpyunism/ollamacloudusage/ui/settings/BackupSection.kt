@@ -51,8 +51,8 @@ fun BackupSection(vm: UsageViewModel) {
         ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
         if (uri != null) {
-            val json = vm.exportSnapshots()
             scope.launch {
+                val json = vm.exportSnapshots()
                 val ok = runCatching {
                     context.contentResolver.openOutputStream(uri)?.use { out ->
                         out.write(json.toByteArray(Charsets.UTF_8))

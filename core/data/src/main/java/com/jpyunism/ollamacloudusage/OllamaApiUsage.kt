@@ -5,6 +5,12 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 
 /** Cómo autentica el usuario ante ollama.com. */
@@ -35,14 +41,56 @@ class UnsupportedUsageResponse(detail: String) :
 class OllamaApiUsage(
     private val client: OkHttpClient = defaultClient(),
     private val baseUrl: String = BASE_URL,
+    private val now: () -> Long = System::currentTimeMillis,
 ) : UsageScraper {
 
+    /**
+     * Pool para pedir las tres rutas en paralelo: antes eran tres round-trips
+     * encadenados (3 × RTT por refresh). Dos hilos alcanzan (balance + los dos
+     * `/api/usage`).
+     */
+    private val pool: ExecutorService = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "ollama-api-fetch").apply { isDaemon = true }
+    }
+
+    /**
+     * Cache corto del desglose por modelo: cambia lento y el endpoint está
+     * limitado a 10 req/min. Clave = ruta + hash de la key (nunca la key).
+     */
+    private val modelsCache = ConcurrentHashMap<String, Pair<Long, List<ModelUsage>>>()
+
     override fun fetchUsage(apiKey: String): UsageData {
-        val usage = parseBalance(getJson("/api/balance", apiKey))
-        return usage.copy(
-            sessionModels = modelsOrEmpty("/api/usage?range=24h&group_by=model", apiKey),
-            weeklyModels = modelsOrEmpty("/api/usage?range=7d&group_by=model", apiKey),
-        )
+        // Las tres llamadas son independientes: se lanzan juntas y se espera
+        // al máximo, no a la suma. `/api/balance` es la única que puede
+        // propagar error (key inválida / límite), así que se lee primero.
+        val balanceFuture = pool.submit(Callable { getJson("/api/balance", apiKey) })
+        val sessionFuture = pool.submit(Callable { cachedModels(PATH_SESSION_MODELS, apiKey) })
+        val weeklyFuture = pool.submit(Callable { cachedModels(PATH_WEEKLY_MODELS, apiKey) })
+
+        val usage = parseBalance(await(balanceFuture))
+        val sessionModels = awaitOrEmpty(sessionFuture)
+        val weeklyModels = awaitOrEmpty(weeklyFuture)
+        return usage.copy(sessionModels = sessionModels, weeklyModels = weeklyModels)
+    }
+
+    private fun <T> await(future: Future<T>): T = try {
+        future.get(FETCH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+    } catch (e: ExecutionException) {
+        throw e.cause ?: e
+    }
+
+    private fun awaitOrEmpty(future: Future<List<ModelUsage>>): List<ModelUsage> =
+        runCatching { await(future) }.getOrDefault(emptyList())
+
+    /** Desglose por modelo con TTL corto, o vacío si el endpoint falla. */
+    private fun cachedModels(path: String, apiKey: String): List<ModelUsage> {
+        val key = "$path|${apiKey.hashCode()}"
+        val cached = modelsCache[key]
+        val ts = now()
+        if (cached != null && ts - cached.first < MODELS_TTL_MS) return cached.second
+        return modelsOrEmpty(path, apiKey).also { models ->
+            if (models.isNotEmpty()) modelsCache[key] = ts to models
+        }
     }
 
     private fun getJson(path: String, apiKey: String): String {
@@ -201,6 +249,16 @@ class OllamaApiUsage(
 
     private companion object {
         const val BASE_URL = "https://ollama.com"
+
+        /** Desglose por modelo, ventana de sesión y ventana semanal. */
+        const val PATH_SESSION_MODELS = "/api/usage?range=24h&group_by=model"
+        const val PATH_WEEKLY_MODELS = "/api/usage?range=7d&group_by=model"
+
+        /** TTL del cache de desglose: cambia lento y el endpoint tiene 10 req/min. */
+        const val MODELS_TTL_MS = 3 * 60_000L
+
+        /** Tope por request dentro del pool (el OkHttpClient ya tiene callTimeout). */
+        const val FETCH_TIMEOUT_SECONDS = 25L
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)

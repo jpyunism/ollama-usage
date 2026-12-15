@@ -1,25 +1,43 @@
 package com.jpyunism.ollamacloudusage
 
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.time.Instant
+import java.util.concurrent.TimeUnit
 
 interface UsageScraper {
     fun fetchUsage(cookie: String): UsageData
 }
 
-class OllamaUsageScraper : UsageScraper {
+class OllamaUsageScraper(
+    /**
+     * Cliente compartido: `Jsoup.connect()` abría su propia conexión y pagaba
+     * handshake TCP+TLS completo en cada refresh, sin pool ni HTTP/2.
+     */
+    private val client: OkHttpClient = defaultClient(),
+    private val url: String = SETTINGS_URL,
+) : UsageScraper {
 
     /** Obtiene el consumo desde https://ollama.com/settings usando la cookie de sesión. */
     override fun fetchUsage(cookie: String): UsageData {
-        val doc = Jsoup.connect("https://ollama.com/settings")
-            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36")
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
             .header("Accept", "text/html,application/xhtml+xml")
             .header("Cookie", cookie)
-            .timeout(15_000)
-            .get()
-        return parseUsage(doc)
+            .build()
+        val html = client.newCall(request).execute().use { resp ->
+            when {
+                // Cookie inválida/expirada (o sesión bloqueada): no es fallo de red.
+                resp.code == 401 || resp.code == 403 -> throw CookieExpiredException()
+                !resp.isSuccessful -> throw RuntimeException("HTTP ${resp.code}")
+            }
+            resp.body?.string().orEmpty()
+        }
+        return parseUsage(Jsoup.parse(html))
     }
 
     /**
@@ -78,8 +96,7 @@ class OllamaUsageScraper : UsageScraper {
     internal fun parseMeter(track: Element?): Meter {
         if (track == null) return Meter(0.0, emptyList())
 
-        val pct = Regex("""([\d.]+)%\s+used""")
-            .find(track.attr("aria-label"))
+        val pct = PERCENT_USED.find(track.attr("aria-label"))
             ?.groupValues?.get(1)
             ?.toDoubleOrNull()
             ?: 0.0
@@ -87,8 +104,7 @@ class OllamaUsageScraper : UsageScraper {
         val models = track.select("[data-usage-segment]").mapNotNull { seg ->
             val model = seg.attr("data-model")
             val requests = seg.attr("data-requests").toLongOrNull() ?: return@mapNotNull null
-            val width = Regex("""([\d.]+)%""")
-                .find(seg.attr("style"))
+            val width = PERCENT_WIDTH.find(seg.attr("style"))
                 ?.groupValues?.get(1)
                 ?.toDoubleOrNull()
                 ?: 0.0
@@ -96,6 +112,21 @@ class OllamaUsageScraper : UsageScraper {
         }
 
         return Meter(pct, models)
+    }
+
+    private companion object {
+        const val SETTINGS_URL = "https://ollama.com/settings"
+        const val USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36"
+
+        /** Compiladas una vez: antes se instanciaban en cada parseo de meter. */
+        val PERCENT_USED = Regex("""([\d.]+)%\s+used""")
+        val PERCENT_WIDTH = Regex("""([\d.]+)%""")
+
+        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
     }
 }
 

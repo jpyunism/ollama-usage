@@ -24,20 +24,39 @@ class AppContainer(context: Context) {
     /** Preferencias con secretos cifrados en reposo. */
     val prefs = SecurePrefs.get(appContext)
 
-    /** Cliente HTTP compartido por API, update-check y descargas. */
+    /**
+     * Cliente HTTP compartido por API, scraper, update-check y descargas: un
+     * solo pool de conexiones (keep-alive/HTTP/2). `callTimeout` acota el
+     * total: sin él, un cuerpo que gotea puede tardar 2 × readTimeout.
+     */
     val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
         .build()
+
+    /**
+     * Histórico en su propio archivo de preferencias: así los ajustes (tema,
+     * idioma, alertas) no reescriben en disco el blob de ~90 KB del histórico
+     * en cada `apply()`. La primera vez migra solo desde [prefs].
+     */
+    val historyStore: UsageHistoryStore by lazy {
+        UsageHistoryStore(
+            prefs = appContext.getSharedPreferences(UsageHistoryStore.PREFS_NAME, Context.MODE_PRIVATE),
+            legacyPrefs = prefs,
+        )
+    }
 
     /** Único pipeline de refresco de consumo (VM, WorkManager y FGS). */
     val usageRepository: UsageRepository by lazy {
         UsageRepository(
             context = appContext,
             prefs = prefs,
-            scraper = OllamaUsageScraper(),
+            scraper = OllamaUsageScraper(httpClient),
             apiScraper = OllamaApiUsage(httpClient),
-            historyStore = UsageHistoryStore(prefs),
+            // La misma instancia que [historyStore]: con cache en memoria, dos
+            // instancias verían estados distintos.
+            historyStore = historyStore,
         )
     }
 
@@ -50,9 +69,6 @@ class AppContainer(context: Context) {
     val versionName: String = runCatching {
         appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName ?: "0"
     }.getOrElse { "0" }
-
-    /** Store del histórico compartido (mismo prefs que el repository). */
-    val historyStore: UsageHistoryStore by lazy { UsageHistoryStore(prefs) }
 
     /** Intervalo de refresco guardado. */
     val refreshInterval: Int

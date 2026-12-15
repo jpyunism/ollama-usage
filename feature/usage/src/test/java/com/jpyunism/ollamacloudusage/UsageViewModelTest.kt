@@ -852,4 +852,34 @@ class UsageViewModelTest {
         assertTrue("debe mapear a Error", vm.uiState.value is UiState.Error)
         assertFalse("el flag de refreshing debe resetearse", vm.isRefreshing.value)
     }
+
+    @Test
+    fun `la comparativa de cuentas no refetchea dentro del TTL`() = runTest {
+        val prefs = fakePrefs()
+        // Dos cuentas API key: es el mínimo para que la comparativa exista.
+        every { prefs.getString(AccountStore.KEY_ACCOUNTS, null) } returns
+            "[{\"id\":\"a1\",\"label\":\"A\",\"apiKey\":\"k1\"}," +
+            "{\"id\":\"a2\",\"label\":\"B\",\"apiKey\":\"k2\"}]"
+        every { prefs.getString(AccountStore.KEY_ACTIVE_ID, null) } returns "a1"
+
+        val repo = mockk<UsageRepository>(relaxed = true)
+        every { repo.hasAuth() } returns false
+        coEvery { repo.fetchUsageForAccount(any()) } returns Result.success(sampleData())
+
+        val vm = buildVm(prefs, repo)
+        testScheduler.advanceUntilIdle()
+        // El init ya hizo un fetch por cuenta.
+        coVerify(exactly = 2) { repo.fetchUsageForAccount(any()) }
+
+        // Segunda llamada sin force y dentro del TTL: no debe pedir nada.
+        vm.refreshAccountUsages()
+        testScheduler.advanceUntilIdle()
+        coVerify(exactly = 2) { repo.fetchUsageForAccount(any()) }
+        assertEquals(2, vm.accountUsages.value.size)
+
+        // Con force (cambio de cuenta) sí refetchea.
+        vm.refreshAccountUsages(force = true)
+        testScheduler.advanceUntilIdle()
+        coVerify(exactly = 4) { repo.fetchUsageForAccount(any()) }
+    }
 }

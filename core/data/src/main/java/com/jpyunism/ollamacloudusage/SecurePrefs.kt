@@ -62,12 +62,19 @@ object SecurePrefs {
      */
     fun migrateLegacy(context: Context) {
         runCatching {
+            // Early exit barato: tras la primera migración los ficheros legacy
+            // ya no existen, y abrir el prefs legacy cargaría su XML entero en
+            // el arranque (I/O en el hilo principal).
+            val dataDir = context.applicationInfo.dataDir
+            val legacyFile = File(dataDir, "shared_prefs/$LEGACY_NAME.xml")
+            val oldEncryptedFile = File(dataDir, "shared_prefs/$OLD_ENCRYPTED_NAME.xml")
+            if (!legacyFile.exists() && !oldEncryptedFile.exists()) return
             val legacy = context.getSharedPreferences(LEGACY_NAME, Context.MODE_PRIVATE)
             migrateSecrets(legacy, get(context))
             // Solo después de migrar, borra los archivos de formatos anteriores
             // (cookie en claro y prefs cifradas viejas).
-            File(context.applicationInfo.dataDir, "shared_prefs/$LEGACY_NAME.xml").delete()
-            File(context.applicationInfo.dataDir, "shared_prefs/$OLD_ENCRYPTED_NAME.xml").delete()
+            legacyFile.delete()
+            oldEncryptedFile.delete()
         }
     }
 

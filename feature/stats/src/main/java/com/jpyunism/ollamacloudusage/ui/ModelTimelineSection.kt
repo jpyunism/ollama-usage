@@ -226,6 +226,9 @@ private fun ModelTimelineChart(
     val first = snapshots.first().timestampMillis
     val last = snapshots.last().timestampMillis
 
+    val gridPaint = rememberTextPaint(labelColor, 10f)
+    val datePaint = rememberTextPaint(labelColor, 10f, android.graphics.Paint.Align.CENTER)
+
     Canvas(
         modifier = Modifier
             .fillMaxWidth()
@@ -256,19 +259,11 @@ private fun ModelTimelineChart(
                 formatPercent(pct),
                 chartLeft - with(density) { 4.dp.toPx() },
                 y + with(density) { 4.dp.toPx() },
-                android.graphics.Paint().apply {
-                    color = labelColor.toArgb()
-                    textSize = with(density) { 10.sp.toPx() }
-                },
+                gridPaint,
             )
         }
 
         // Labels X: primera y ultima fecha del historico.
-        val datePaint = android.graphics.Paint().apply {
-            color = labelColor.toArgb()
-            textSize = with(density) { 10.sp.toPx() }
-            textAlign = android.graphics.Paint.Align.CENTER
-        }
         drawContext.canvas.nativeCanvas.drawText(
             formatModelDate(first),
             chartLeft,
@@ -327,7 +322,14 @@ private fun ModelLegendItem(color: Color, label: String) {
     }
 }
 
-private fun formatModelDate(ts: Long): String =
-    Instant.ofEpochMilli(ts)
+private val MODEL_DAY_FORMATTERS = java.util.concurrent.ConcurrentHashMap<Locale, DateTimeFormatter>()
+
+private fun formatModelDate(ts: Long): String {
+    val locale = Locale.getDefault()
+    val formatter = MODEL_DAY_FORMATTERS.getOrPut(locale) {
+        DateTimeFormatter.ofPattern("d MMM", locale)
+    }
+    return Instant.ofEpochMilli(ts)
         .atZone(ZoneId.systemDefault())
-        .format(DateTimeFormatter.ofPattern("d MMM", Locale.getDefault()))
+        .format(formatter)
+}

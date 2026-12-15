@@ -23,6 +23,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.Icons
@@ -90,6 +91,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlinx.coroutines.launch
 
 
@@ -196,6 +198,10 @@ private fun SuccessContent(
     onChangeAuth: () -> Unit,
     onShare: () -> Unit = {},
 ) {
+    // Un solo tick por minuto para todos los textos de reset/balance: leer
+    // `Instant.now()` en composición los dejaba congelados hasta que otra cosa
+    // recomponía la pantalla.
+    val now = rememberNow()
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -223,8 +229,8 @@ private fun SuccessContent(
             // Switcher de cuentas (Feature A): solo aparece con más de una.
             AccountSwitcherRow(accounts, activeAccountId, onSelectAccount)
         }
-        UsageMeterCard(stringResource(R.string.session_usage), data.sessionPercent, data.sessionModels, data.sessionResetAt, HistoryPeriod.SESSION.duration, alertThreshold, criticalThreshold, onModelClick)
-        UsageMeterCard(stringResource(R.string.weekly_usage), data.weeklyPercent, data.weeklyModels, data.weeklyResetAt, HistoryPeriod.WEEK.duration, alertThreshold, criticalThreshold, onModelClick)
+        UsageMeterCard(stringResource(R.string.session_usage), data.sessionPercent, data.sessionModels, data.sessionResetAt, HistoryPeriod.SESSION.duration, alertThreshold, criticalThreshold, onModelClick, now)
+        UsageMeterCard(stringResource(R.string.weekly_usage), data.weeklyPercent, data.weeklyModels, data.weeklyResetAt, HistoryPeriod.WEEK.duration, alertThreshold, criticalThreshold, onModelClick, now)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             // maxLines=1 + autoSize: en pantallas angostas el texto de los
             // botones se quebraba a mitad de palabra ("Refres h", "Change
@@ -281,6 +287,9 @@ private fun AccountSwitcherRow(
 
 @Composable
 private fun Header(data: UsageData, lastUpdated: Long?) {
+    // Locale observable: leer Locale.getDefault() en composición no recompone
+    // al cambiar de idioma (lint: NonObservableLocale).
+    val locale = LocalConfiguration.current.locales[0]
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.plan_format, data.plan), style = MaterialTheme.typography.titleMedium)
@@ -288,7 +297,7 @@ private fun Header(data: UsageData, lastUpdated: Long?) {
             if (lastUpdated != null) {
                 val time = Instant.ofEpochMilli(lastUpdated)
                     .atZone(ZoneId.systemDefault())
-                    .format(DateTimeFormatter.ofPattern("HH:mm"))
+                    .format(timeFormatter(locale))
                 Text(
                     stringResource(R.string.updated_at, time),
                     style = MaterialTheme.typography.bodySmall,
@@ -298,6 +307,12 @@ private fun Header(data: UsageData, lastUpdated: Long?) {
         }
     }
 }
+
+/** Formateadores HH:mm cacheados por locale (antes se compilaban por llamada). */
+private val TIME_FORMATTERS = java.util.concurrent.ConcurrentHashMap<Locale, DateTimeFormatter>()
+
+private fun timeFormatter(locale: Locale): DateTimeFormatter =
+    TIME_FORMATTERS.getOrPut(locale) { DateTimeFormatter.ofPattern("HH:mm", locale) }
 
 @Composable
 private fun UsageMeterCard(
@@ -309,7 +324,10 @@ private fun UsageMeterCard(
     alertThreshold: Int,
     criticalThreshold: Int,
     onModelClick: (String) -> Unit = {},
+    /** Epoch millis del tick de 1 min compartido por la pantalla. */
+    now: Long = System.currentTimeMillis(),
 ) {
+    val locale = LocalConfiguration.current.locales[0]
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
@@ -343,14 +361,14 @@ private fun UsageMeterCard(
                                 resetsOn = stringResource(R.string.reset_on),
                             ),
                         )?.replaceFirstChar { it.uppercase() }
-                            ?: stringResource(R.string.resets_at, resetAt.atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("HH:mm"))),
+                            ?: stringResource(R.string.resets_at, resetAt.atZone(ZoneId.systemDefault()).format(timeFormatter(locale))),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     val balance = computeBalance(
                         percent,
                         resetAt,
-                        Instant.now(),
+                        Instant.ofEpochMilli(now),
                         duration,
                     )
                     val balanceText = balanceLabel(

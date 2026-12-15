@@ -51,6 +51,14 @@ class OllamaUsageApp : Application() {
             // arranque de la app (cubre reinicio del dispositivo, REQ-114).
             DailySummaryWorker.schedule(this)
         }
+        // Warm-up del histórico FUERA del hilo principal: parsear el JSON de
+        // ~90 KB en la primera lectura cuesta ~100-250 ms en ART. Al hacerlo
+        // aquí, la primera pantalla de Estadísticas pinta ya con el cache del
+        // store caliente (auditoría 2026-12, H1).
+        Thread({ runCatching { container.historyStore.load() } }, "history-warmup").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     /**
