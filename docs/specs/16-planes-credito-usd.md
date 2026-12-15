@@ -134,3 +134,84 @@ aplicable se omite la alerta), onboarding, widget layout.
 - Captura del emulador con la tarjeta de créditos: saldo restante en USD, periodo
   mensual y desglose por modelo ordenado por costo.
 - `adb logcat -d -b crash` sin `FATAL EXCEPTION` y sin `ANR`.
+
+## Revisión 2 — verificación en vivo del contrato (2026-12-15 11:31Z)
+
+Re-sondeo con la key real (`curl`, HTTP 200) y contra `docs.ollama.com/llms-full.txt`
+descargado el mismo día. **Resultado: no hay endpoints ni parámetros nuevos**; los
+"parámetros nuevos" del plan de créditos son los de esta spec (`balance_usd`,
+`allowance_usd`, `period`, `purchased.balance_usd`, `usage_usd`, `*_tokens`,
+`remainder`), y siguen sin implementarse en el código (el último commit sólo agrega
+este spec).
+
+### Lo que confirma el sondeo
+
+- `/api/balance` sin parámetros: `?range=7d` → `400 {"error":"unsupported or repeated
+  parameter: range"}`. Los parámetros válidos de `/api/usage` se descubren por el
+  mensaje de error, no adivinando:
+  - `group_by` → `400 {"error":"group_by must be one of: model"}`
+  - `range` → `400 {"error":"range must be 24h, 7d, or 30d"}`
+  - `scope` → `400 {"error":"scope must be self or team"}`
+- No existe endpoint de plan/suscripción: `/api/subscription`, `/api/credits`,
+  `/api/plan`, `/api/account` → `404 {"error":"path \"/api/x\" not found"}`. El saldo
+  se reconstruye sólo con `/api/balance`; **el nombre del plan no viaja por la API**.
+- La cuenta de prueba sigue en esquema **legacy** (evidencia 2026-12-15): `session`
+  97.53 % restante, `weekly` 95.01 %, `purchased.balance_usd = 0`; `/api/usage`
+  devuelve sólo `request_count` (2.231 en 7d). Consecuencia: los criterios del
+  esquema de créditos se validan con fixtures; contra un plan real de créditos sólo
+  se puede verificar cuando la cuenta migre o con otra key.
+- Docs (`/api/cloud-usage`) declaran explícitamente lo que **todavía no existe**:
+  rangos personalizados, desglose por API key y desglose por miembro del equipo
+  ("Coming soon"). No diseñar contra eso.
+
+### Detalles del contrato que la spec original no fijaba (y ahora sí)
+
+1. `usage_usd` y los tres campos de tokens aparecen **también por grupo y por bucket**
+   (`groups[].input_tokens|cached_input_tokens|output_tokens`), no sólo en `totals`.
+2. `remainder` existe en `totals` **y** en cada bucket, y se omite cuando está vacío;
+   un bucket sin requests trae `groups: []` (lista vacía, no ausente).
+3. Los `groups` se seleccionan y ordenan por `usage_usd` del rango completo, y **el
+   mismo conjunto/orden se repite en todos los buckets**; grupos sin requests en un
+   bucket se omiten.
+4. `until` llega con **nanosegundos** de precisión real:
+   `"until":"2026-12-15T11:30:11.872490406Z"`. `Instant.parse` lo acepta; cualquier
+   parseo con `SimpleDateFormat` o un pattern de 3 decimales lo rompe. No formatear
+   `until` como si fuera fecha de reset: es el borde del rango, no un reset de cuota.
+5. `/api/usage` mide cloud inference **+ web search + web fetch**; `group_by` sólo
+   acepta `model`, así que no hay forma de separar "búsqueda" de "inferencia". No
+   inventar esa categoría en la UI.
+6. `scope=team` es sólo para admin de Team (403 si no); el balance de Team es el mismo
+   para todos los miembros y los créditos incluidos se consumen antes que los
+   comprados.
+7. `402` (Payment Required) significa modelo de pago sin plan o **créditos agotados o
+   pago fallido**: es un estado de saldo, no una key rota; la app hoy lo muestra como
+   `HTTP 402` genérico.
+8. El periodo incluido es mensual por aniversario de suscripción (también en planes
+   anuales) y no rueda: lo no usado se pierde. Los rangos de `/api/usage` son
+   24h/7d/30d y **no coinciden** con el periodo, por lo que el gasto del periodo sólo
+   sale de `1 - balance_usd/allowance_usd`, nunca sumando buckets.
+9. Planes y créditos vigentes en `ollama.com/pricing`: Pro $20/mes ($200/año) → $60 de
+   créditos; Max $100/mes → $300; Team $500/mes → $1.000 compartidos; Pay as you go $0
+   sin incluidos. Concurrencia 3 (PAYG/Pro) y 10 (Max/Team). Ollama avisa por email al
+   90 % del incluido: umbral natural para las alertas cuando `kind == CREDITS`.
+
+### Criterios de aceptación adicionales
+
+8. **Dado** un bucket sin requests, **cuando** se parsea, **entonces** `groups: []`
+   produce lista vacía sin excepción y el bucket aporta 0 al histórico.
+9. **Dado** `remainder` con `usage_usd` en `totals`, **entonces** aparece como
+   "Otros" con el costo agregado y sus tokens, y no se descarta.
+10. **Dado** un `until` con 9 decimales, **cuando** se parsea, **entonces** no hay
+    excepción y el valor no se usa como fecha de reset de cuota.
+11. **Dado** un 402, **entonces** el mensaje es "saldo o plan agotado" (con acción a
+    billing), no `HTTP 402`; y **dado** 403 "cloud deshabilitado/suspendido" el
+    mensaje lo distingue de key inválida (401).
+12. **Dado** un balance de créditos, **entonces** la UI no inventa el nombre del plan
+    (la API no lo entrega) ni un "$ gastado del periodo" distinto de
+    `1 - balance_usd/allowance_usd`.
+
+### NO-alcance de la Revisión 2
+
+No implementar `scope=team`, rangos personalizados, desglose por API key ni por
+miembro: no existen todavía en la API. No hardcodear la tabla de precios de
+`ollama.com/pricing` en la app.
