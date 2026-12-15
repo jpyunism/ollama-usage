@@ -3,6 +3,35 @@
 Todas las novedades de la app, agrupadas por version. Sigue semver
 (`MAJOR.MINOR.PATCH`).
 
+## v0.39.0 (2026-12-15)
+
+### Rendimiento medido, no prometido
+
+Auditoría completa (`docs/auditoria-performance.md`) con números reales de
+emulador y microbench, y las optimizaciones que salieron de ella.
+
+- **Arranque en frío −29 %** (743–792 ms → 502–568 ms). El histórico ya no se
+  parsea en el hilo principal: vive en su propio archivo de preferencias con
+  cache en memoria (un parseo por proceso) y se calienta en un hilo aparte. El
+  A/B con 600 snapshots pasó de costar **+270 ms** a **0**.
+- **Un solo `load()` del histórico por refresh** (antes 4–6, dos de ellos en el
+  hilo principal). Exportar el backup y recargar tras refrescar ya no bloquean
+  la UI.
+- **Estadísticas**: el cálculo (resumen, marcadores, barras, comparativa,
+  proyección) se hace una vez por cambio de datos, no en cada recomposición; las
+  tres pestañas ya no se componen siempre; los gráficos cachean Paints,
+  formateadores y etiquetas, y dibujan 180 puntos en vez de 600.
+- Los textos de "resetea en…" se actualizan solos una vez por minuto (antes se
+  quedaban congelados hasta que otra cosa repintara la pantalla).
+- **Red**: las tres consultas de la API van en paralelo (antes encadenadas) y el
+  desglose por modelo se cachea 3 min. El scraper usa el cliente HTTP compartido
+  (adiós al handshake TLS por refresh). La comparativa de cuentas ya no dispara
+  una request por cuenta cada vez que abres la app (TTL de 10 min).
+- **Build**: `parallel`, `build cache` y `configuration cache` activados
+  (build sin cambios: 14 s → 5,6 s).
+- Los ajustes ya no reescriben en disco el blob de 90 KB del histórico en cada
+  cambio de preferencia.
+
 ## v0.38.8 (2026-11-15)
 
 ### Nuevo: control de frecuencia con precisión al minuto

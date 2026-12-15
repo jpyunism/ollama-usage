@@ -14,8 +14,8 @@ android {
         applicationId = "com.jpyunism.ollamacloudusage"
         minSdk = 26
         targetSdk = 36
-        versionCode = 63
-        versionName = "0.38.8"
+        versionCode = 64
+        versionName = "0.39.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -72,6 +72,13 @@ kotlin {
     compilerOptions {
         jvmTarget = JvmTarget.JVM_17
     }
+}
+
+composeCompiler {
+    // Estabilidad declarada de las clases del modelo (ver M7 del informe):
+    // sin esto, cualquier composable que reciba UsageData/HistoryState/etc.
+    // se recompone siempre.
+    stabilityConfigurationFiles.add(rootProject.layout.projectDirectory.file("compose_stability.conf"))
 }
 
 dependencies {
