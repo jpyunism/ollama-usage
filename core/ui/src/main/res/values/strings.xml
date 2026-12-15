@@ -307,4 +307,26 @@
     <string name="projection_trend_rising">Consumo en aumento</string>
     <string name="projection_trend_stable">Consumo estable</string>
     <string name="projection_trend_falling">Consumo en descenso</string>
+
+    <!-- Planes con créditos en USD (spec 16) -->
+    <string name="credits_title">Créditos del plan</string>
+    <string name="credits_payg_title">Saldo disponible</string>
+    <string name="credits_balance">%1$s de %2$s</string>
+    <string name="credits_left_only">%1$s disponibles</string>
+    <string name="credits_purchased">Comprados: %1$s</string>
+    <string name="credits_period_until">Renueva %1$s</string>
+    <string name="credits_tokens">%1$s tokens en 7 días · %2$s en caché</string>
+    <string name="credits_models_title">Gasto por modelo (7 días)</string>
+    <string name="credits_model_row">%1$s · %2$s</string>
+    <string name="credits_no_percent">Sin créditos incluidos: la cuenta opera con saldo comprado.</string>
+    <string name="error_credits_depleted">La cuenta se quedó sin créditos o el plan no cubre este modelo. Revisa el saldo en ollama.com/settings.</string>
+    <string name="error_cloud_disabled">Ollama Cloud está deshabilitado en la cuenta o la cuenta está suspendida.</string>
+    <string name="error_rate_limited">Demasiadas consultas a ollama.com. Reintenta en %1$d s.</string>
+    <string name="error_rate_limited_minute">Demasiadas consultas a ollama.com. Reintenta en un minuto.</string>
+    <string name="refresh_error_label">No se pudo actualizar</string>
+    <string name="widget_credits">Saldo %1$s</string>
+    <string name="widget_credits_period">Periodo hasta %1$s</string>
+    <string name="widget_credits_purchased">Comprados %1$s</string>
+    <string name="persistent_title_credits">Créditos: %1$s%% usado</string>
+    <string name="projection_credits_title">Proyección del período</string>
 </resources>

@@ -197,4 +197,14 @@ private fun errorText(error: UsageError): String = when (error) {
     UsageError.InvalidApiKey -> stringResource(R.string.api_key_invalid)
     UsageError.CookieExpired -> stringResource(R.string.cookie_expired)
     is UsageError.Network -> stringResource(R.string.network_error, error.detail)
+    UsageError.CloudDisabled -> stringResource(R.string.error_cloud_disabled)
+    is UsageError.CreditsDepleted -> stringResource(R.string.error_credits_depleted)
+    is UsageError.RateLimited -> {
+        val seconds = error.retryAfterSeconds
+        if (seconds != null) {
+            stringResource(R.string.error_rate_limited, seconds)
+        } else {
+            stringResource(R.string.error_rate_limited_minute)
+        }
+    }
 }

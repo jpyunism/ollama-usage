@@ -225,6 +225,16 @@ fun CookieSetup(vm: UsageViewModel, state: UiState) {
                             UsageError.NoAuth -> stringResource(R.string.connect_account)
                             is UsageError.Network ->
                                 stringResource(R.string.network_error, err.detail.ifBlank { stringResource(R.string.unknown_error) })
+                            is UsageError.CreditsDepleted -> stringResource(R.string.error_credits_depleted)
+                            UsageError.CloudDisabled -> stringResource(R.string.error_cloud_disabled)
+                            is UsageError.RateLimited -> {
+                                val seconds = err.retryAfterSeconds
+                                if (seconds != null) {
+                                    stringResource(R.string.error_rate_limited, seconds)
+                                } else {
+                                    stringResource(R.string.error_rate_limited_minute)
+                                }
+                            }
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onErrorContainer,

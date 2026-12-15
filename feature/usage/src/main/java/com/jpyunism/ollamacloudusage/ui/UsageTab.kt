@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Button
@@ -80,6 +81,9 @@ import com.jpyunism.ollamacloudusage.modelPercent
 import com.jpyunism.ollamacloudusage.balanceLabel
 import com.jpyunism.ollamacloudusage.computeBalance
 import com.jpyunism.ollamacloudusage.formatPercent
+import com.jpyunism.ollamacloudusage.formatTokens
+import com.jpyunism.ollamacloudusage.formatUsd
+import com.jpyunism.ollamacloudusage.UsageError
 import com.jpyunism.ollamacloudusage.shareSummaryText
 import com.jpyunism.ollamacloudusage.formatReset
 import com.jpyunism.ollamacloudusage.groupModels
@@ -149,6 +153,7 @@ fun UsageTab(vm: UsageViewModel, state: UiState, isRefreshing: Boolean = false) 
                 lastUpdated = state.lastUpdated,
                 weeklyProjection = state.weeklyProjection,
                 sessionProjection = state.sessionProjection,
+                refreshError = state.refreshError,
                 alertThreshold = alertSettings.weeklyAlert,
                 criticalThreshold = alertSettings.weeklyCritical,
                 accounts = accounts,
@@ -186,6 +191,8 @@ fun UsageTab(vm: UsageViewModel, state: UiState, isRefreshing: Boolean = false) 
 private fun SuccessContent(
     data: UsageData,
     lastUpdated: Long?,
+    /** Fallo del último refresco con datos buenos previos (banner, no error). */
+    refreshError: UsageError? = null,
     weeklyProjection: ProjectionEngine.Result?,
     sessionProjection: ProjectionEngine.Result?,
     alertThreshold: Int,
@@ -210,10 +217,17 @@ private fun SuccessContent(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Header(data, lastUpdated)
+        // Fallo del último refresco con datos buenos previos (429/5xx/red):
+        // banner, no pantalla de error (spec 16 criterio 6).
+        refreshError?.let { RefreshErrorBanner(it) }
         // Proyeccion de agotamiento (issue #54): solo si hay datos suficientes.
         if (weeklyProjection != null) {
             ProjectionCard(
-                title = stringResource(R.string.projection_weekly_title),
+                title = if (data.isCredits) {
+                    stringResource(R.string.projection_credits_title)
+                } else {
+                    stringResource(R.string.projection_weekly_title)
+                },
                 result = weeklyProjection,
                 resetAt = data.weeklyResetAt,
             )
@@ -229,8 +243,15 @@ private fun SuccessContent(
             // Switcher de cuentas (Feature A): solo aparece con más de una.
             AccountSwitcherRow(accounts, activeAccountId, onSelectAccount)
         }
-        UsageMeterCard(stringResource(R.string.session_usage), data.sessionPercent, data.sessionModels, data.sessionResetAt, HistoryPeriod.SESSION.duration, alertThreshold, criticalThreshold, onModelClick, now)
-        UsageMeterCard(stringResource(R.string.weekly_usage), data.weeklyPercent, data.weeklyModels, data.weeklyResetAt, HistoryPeriod.WEEK.duration, alertThreshold, criticalThreshold, onModelClick, now)
+        // Planes medidos en dólares (spec 16): una sola tarjeta con el saldo del
+        // período. Las ventanas sesión/semana son de los planes legacy y ahí no
+        // aplican: mostrarlas duplicaría el mismo número bajo dos etiquetas.
+        if (data.isCredits) {
+            CreditsCard(data, alertThreshold, criticalThreshold, onModelClick)
+        } else {
+            UsageMeterCard(stringResource(R.string.session_usage), data.sessionPercent, data.sessionModels, data.sessionResetAt, HistoryPeriod.SESSION.duration, alertThreshold, criticalThreshold, onModelClick, now)
+            UsageMeterCard(stringResource(R.string.weekly_usage), data.weeklyPercent, data.weeklyModels, data.weeklyResetAt, HistoryPeriod.WEEK.duration, alertThreshold, criticalThreshold, onModelClick, now)
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             // maxLines=1 + autoSize: en pantallas angostas el texto de los
             // botones se quebraba a mitad de palabra ("Refres h", "Change
@@ -314,6 +335,12 @@ private val TIME_FORMATTERS = java.util.concurrent.ConcurrentHashMap<Locale, Dat
 private fun timeFormatter(locale: Locale): DateTimeFormatter =
     TIME_FORMATTERS.getOrPut(locale) { DateTimeFormatter.ofPattern("HH:mm", locale) }
 
+/** Formateadores de día-mes cacheados por locale (período de créditos). */
+private val DATE_FORMATTERS = java.util.concurrent.ConcurrentHashMap<Locale, DateTimeFormatter>()
+
+private fun dateFormatter(locale: Locale): DateTimeFormatter =
+    DATE_FORMATTERS.getOrPut(locale) { DateTimeFormatter.ofPattern("d MMM", locale) }
+
 @Composable
 private fun UsageMeterCard(
     title: String,
@@ -392,43 +419,7 @@ private fun UsageMeterCard(
                 Spacer(Modifier.height(12.dp))
                 HorizontalDivider()
                 Spacer(Modifier.height(8.dp))
-                val others = othersGroup(sortedByUsage(models))
-                sortedByUsage(models).forEach { m ->
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 2.dp)
-                            // Feature C (issue #20): tap en el modelo → evolución.
-                            .clickable { onModelClick(m.model) },
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Box(
-                                Modifier
-                                    .size(10.dp)
-                                    .background(
-                                        if (others?.contains(m) == true) {
-                                            MaterialTheme.colorScheme.outlineVariant
-                                        } else {
-                                            coreModelColor(m.model)
-                                        },
-                                        CircleShape,
-                                    )
-                            )
-                            Text(m.model, style = MaterialTheme.typography.bodyMedium)
-                        }
-                        Text(
-                            stringResource(R.string.requests_percent, m.requests, formatPercent(m.percent)),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
+                ModelUsageRows(models, onModelClick, showCost = false)
             }
         }
     }
@@ -540,5 +531,248 @@ private fun ModelEvolutionChart(points: List<Pair<Long, Double>>) {
             if (i == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y)
         }
         drawPath(path, lineColor, style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round))
+    }
+}
+
+/**
+ * Filas del desglose por modelo. En cuentas con créditos se agrega el costo en
+ * USD de cada modelo: el reparto de la API ya viene ordenado por gasto, y el
+ * request crudo dice poco (un modelo caro pesa decenas de veces más).
+ */
+@Composable
+private fun ModelUsageRows(
+    models: List<ModelUsage>,
+    onModelClick: (String) -> Unit,
+    showCost: Boolean = false,
+) {
+    val sorted = sortedByUsage(models)
+    val others = othersGroup(sorted)
+    val othersLabel = stringResource(R.string.others)
+    sorted.forEach { m ->
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(vertical = 2.dp)
+                // Feature C (issue #20): tap en el modelo → evolución.
+                .clickable { onModelClick(m.model) },
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    Modifier
+                        .size(10.dp)
+                        .background(
+                            if (m.isRemainder || others?.contains(m) == true) {
+                                MaterialTheme.colorScheme.outlineVariant
+                            } else {
+                                coreModelColor(m.model)
+                            },
+                            CircleShape,
+                        )
+                )
+                Text(
+                    // La fila `remainder` de la API es el "Otros" agregado.
+                    if (m.isRemainder) othersLabel else m.model,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Text(
+                if (showCost) {
+                    stringResource(
+                        R.string.credits_model_row,
+                        formatUsd(m.costUsd),
+                        stringResource(R.string.requests_percent, m.requests, formatPercent(m.percent)),
+                    )
+                } else {
+                    stringResource(R.string.requests_percent, m.requests, formatPercent(m.percent))
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** Texto del error de refresco, para el banner sobre datos buenos previos. */
+@Composable
+private fun refreshErrorText(err: UsageError): String = when (err) {
+    UsageError.NoAuth -> stringResource(R.string.connect_account)
+    UsageError.CookieExpired -> stringResource(R.string.cookie_expired)
+    UsageError.InvalidApiKey -> stringResource(R.string.api_key_invalid)
+    UsageError.CloudDisabled -> stringResource(R.string.error_cloud_disabled)
+    is UsageError.CreditsDepleted -> stringResource(R.string.error_credits_depleted)
+    is UsageError.RateLimited -> {
+        val seconds = err.retryAfterSeconds
+        if (seconds != null) {
+            stringResource(R.string.error_rate_limited, seconds)
+        } else {
+            stringResource(R.string.error_rate_limited_minute)
+        }
+    }
+    is UsageError.Network -> stringResource(
+        R.string.network_error,
+        err.detail.ifBlank { stringResource(R.string.unknown_error) },
+    )
+}
+
+/** Banner discreto: el último refresco falló pero se conservan los datos. */
+@Composable
+private fun RefreshErrorBanner(err: UsageError) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.errorContainer, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            Icons.Outlined.ErrorOutline,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onErrorContainer,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            stringResource(R.string.refresh_error_label) + ": " + refreshErrorText(err),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onErrorContainer,
+        )
+    }
+}
+
+/**
+ * Tarjeta de una cuenta medida en dólares (Pro/Max/Team nuevos y Pay as you go).
+ *
+ * - Con incluidos: consumo = `1 - balance/allowance`, saldo incluido y período.
+ * - Pay as you go (`allowance_usd` 0 o ausente): sólo saldo comprado, sin
+ *   porcentaje. La API no informa el nombre del plan, así que no se inventa.
+ */
+@Composable
+private fun CreditsCard(
+    data: UsageData,
+    alertThreshold: Int,
+    criticalThreshold: Int,
+    onModelClick: (String) -> Unit = {},
+) {
+    val locale = LocalConfiguration.current.locales[0]
+    val percent = data.creditsPercent
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+        ),
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(
+                    if (percent != null) {
+                        stringResource(R.string.credits_title)
+                    } else {
+                        stringResource(R.string.credits_payg_title)
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                if (percent != null) {
+                    Text(
+                        stringResource(R.string.percent_used, formatPercent(percent)),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = TrafficLightColors.getValue(
+                            TrafficLight.paceColor(percent, alertThreshold, criticalThreshold),
+                        ),
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            if (percent != null) {
+                LinearUsageBar(percent, data.weeklyModels)
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    stringResource(
+                        R.string.credits_balance,
+                        formatUsd(data.balanceUsd ?: 0.0),
+                        formatUsd(data.allowanceUsd ?: 0.0),
+                    ),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+            } else {
+                Text(
+                    stringResource(R.string.credits_left_only, formatUsd(data.creditsLeftUsd ?: 0.0)),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    stringResource(R.string.credits_no_percent),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            // Créditos comprados: sin ellos la lectura del saldo incluido miente
+            // sobre por qué la cuenta sigue funcionando agotado el incluido.
+            data.purchasedUsd?.takeIf { it > 0.0 }?.let { purchased ->
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    stringResource(R.string.credits_purchased, formatUsd(purchased)),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            val periodUntil = data.periodUntil
+            if (periodUntil != null) {
+                Spacer(Modifier.height(4.dp))
+                val countdown = formatReset(
+                    periodUntil,
+                    ResetDisplayMode.COUNTDOWN,
+                    ResetStrings(
+                        resetsSoon = stringResource(R.string.reset_soon),
+                        resetsIn = stringResource(R.string.reset_in),
+                        lessThanMin = stringResource(R.string.reset_less_than_min),
+                        resetsOn = stringResource(R.string.reset_on),
+                    ),
+                )
+                Text(
+                    countdown?.replaceFirstChar { it.uppercase() }
+                        ?: stringResource(
+                            R.string.credits_period_until,
+                            periodUntil.atZone(ZoneId.systemDefault()).format(dateFormatter(locale)),
+                        ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            val tokens = data.inputTokens
+            if (tokens != null) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    stringResource(
+                        R.string.credits_tokens,
+                        formatTokens(tokens + (data.outputTokens ?: 0L)),
+                        formatTokens(data.cachedInputTokens ?: 0L),
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (data.weeklyModels.isNotEmpty()) {
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    stringResource(R.string.credits_models_title),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(4.dp))
+                ModelUsageRows(data.weeklyModels, onModelClick, showCost = true)
+            }
+        }
     }
 }

@@ -205,8 +205,10 @@ class UsageRepository(
         if (prefs.getBoolean(PrefsKeys.NOTIF_ENABLED, true)) {
             runCatching {
                 checkWeeklyThreshold(data)
-                checkSessionThreshold(data)
-                checkPaceAlerts(snapshots)
+                // En cuentas medidas en dólares el período es uno solo (mensual):
+                // alertar por sesión y por semana duplicaría el mismo aviso.
+                if (!data.isCredits) checkSessionThreshold(data)
+                checkPaceAlerts(snapshots, skipSession = data.isCredits)
             }
         }
 
@@ -222,7 +224,7 @@ class UsageRepository(
      * período cruza 100% antes del reset. Una sola vez por período (guard en
      * prefs con el `start` del período notificado).
      */
-    private fun checkPaceAlerts(snapshots: List<UsageSnapshot>) {
+    private fun checkPaceAlerts(snapshots: List<UsageSnapshot>, skipSession: Boolean = false) {
 
         fun check(period: HistoryPeriod, lastKey: String, titleRes: Int, notificationId: Int) {
             // Sin ancla real no se puede calcular el inicio del período: saltear
@@ -249,6 +251,7 @@ class UsageRepository(
             R.string.pace_alert_title_weekly,
             UsageNotifier.PACE_WEEKLY_ID,
         )
+        if (skipSession) return
         check(
             HistoryPeriod.SESSION,
             PrefsKeys.LAST_PACE_PERIOD_SESSION,

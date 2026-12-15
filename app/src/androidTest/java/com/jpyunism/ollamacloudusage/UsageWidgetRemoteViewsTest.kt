@@ -87,4 +87,46 @@ class UsageWidgetRemoteViewsTest {
         // updateAll no debe lanzar aunque no haya widgets instalados.
         UsageWidgetProvider.updateAll(context)
     }
+
+    /** Cuenta medida en dólares (spec 16): el widget pinta saldo, no ventanas. */
+    private fun creditsData(purchased: Double = 25.0): UsageData = UsageData(
+        sessionPercent = 27.5,
+        weeklyPercent = 27.5,
+        sessionResetAt = Instant.now().plusSeconds(86400),
+        sessionModels = emptyList(),
+        weeklyModels = emptyList(),
+        plan = "cloud",
+        planKind = PlanKind.CREDITS,
+        allowanceUsd = 100.0,
+        balanceUsd = 72.5,
+        purchasedUsd = purchased,
+        periodUntil = Instant.now().plusSeconds(86400),
+    )
+
+    @Test
+    fun widgetGrandeConCreditosSePuedeAplicar() {
+        assertApplies(UsageWidgetProvider.buildViews(context, creditsData()), "4x2 créditos")
+    }
+
+    @Test
+    fun widgetGrandePayAsYouGoSePuedeAplicar() {
+        val payg = creditsData(purchased = 25.0).copy(allowanceUsd = 0.0, balanceUsd = 0.0)
+        assertApplies(UsageWidgetProvider.buildViews(context, payg), "4x2 pay as you go")
+    }
+
+    @Test
+    fun widgetCompactoConCreditosSePuedeAplicar() {
+        assertApplies(UsageWidgetProvider.buildCompactViews(context, creditsData()), "2x1 créditos")
+    }
+
+    @Test
+    fun losCreditosSobrevivenElRoundTripDePrefs() {
+        UsageWidgetProvider.saveData(context, creditsData())
+        val reloaded = UsageWidgetProvider.loadDataForTest(context)
+        assertNotNull("el widget no pudo releer los créditos guardados", reloaded)
+        org.junit.Assert.assertEquals(PlanKind.CREDITS, reloaded!!.planKind)
+        org.junit.Assert.assertEquals(72.5, reloaded.balanceUsd!!, 0.001)
+        org.junit.Assert.assertEquals(100.0, reloaded.allowanceUsd!!, 0.001)
+        org.junit.Assert.assertEquals(25.0, reloaded.purchasedUsd!!, 0.001)
+    }
 }

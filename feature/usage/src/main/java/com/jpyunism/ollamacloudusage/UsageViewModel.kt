@@ -29,6 +29,12 @@ sealed interface UiState {
         val weeklyProjection: ProjectionEngine.Result? = null,
         /** Proyeccion de agotamiento de sesion (issue #54); null si hay datos insuficientes. */
         val sessionProjection: ProjectionEngine.Result? = null,
+        /**
+         * Fallo del último refresco conservando los datos buenos anteriores
+         * (429 con Retry-After, 5xx, red): la UI lo muestra como banner y no
+         * pierde la última lectura válida (spec 16 criterio 6).
+         */
+        val refreshError: UsageError? = null,
     ) : UiState
 
     /** Error tipado; la UI lo mapea a un string con resources. */
@@ -332,7 +338,7 @@ class UsageViewModel(
                                 ?: repository.detectedWeeklyAnchor()?.let(Instant::ofEpochMilli),
                             sessionResetAt = data.sessionResetAt,
                         )
-                        h to computeProjections(h)
+                        h to computeProjections(h, credits = data.isCredits)
                     }
                     _history.value = history
                     UiState.Success(
@@ -344,7 +350,16 @@ class UsageViewModel(
                     )
                 } else {
                     val e = result.exceptionOrNull()
-                    UiState.Error(e as? UsageError ?: UsageError.Network(e?.message ?: ""))
+                    val error = e as? UsageError ?: UsageError.Network(e?.message ?: "")
+                    val previous = _uiState.value
+                    // Un fallo transitorio (cupo de la API, 5xx, red) no debe
+                    // reemplazar la pantalla por el setup: se conserva la última
+                    // lectura buena y se avisa arriba (spec 16 criterio 6).
+                    if (previous is UiState.Success && error.isTransient()) {
+                        previous.copy(refreshError = error)
+                    } else {
+                        UiState.Error(error)
+                    }
                 }
             } catch (e: CancellationException) {
                 // Cancelacion deliberada (refreshJob?.cancel() antes de uno
@@ -645,6 +660,7 @@ class UsageViewModel(
      */
     private fun computeProjections(
         history: HistoryState,
+        credits: Boolean = false,
     ): Pair<ProjectionEngine.Result?, ProjectionEngine.Result?> {
         val now = Instant.now()
         val weekly = ProjectionEngine.project(
@@ -653,6 +669,9 @@ class UsageViewModel(
             now = now,
             selector = { it.weeklyPercent },
         )
+        // En cuentas con créditos hay un solo período (mensual): la proyección
+        // de sesión sería el mismo cálculo otra vez.
+        if (credits) return weekly to null
         val session = ProjectionEngine.project(
             snapshots = history.snapshots,
             resetAt = history.sessionResetAt,

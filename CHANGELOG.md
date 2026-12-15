@@ -3,6 +3,45 @@
 Todas las novedades de la app, agrupadas por version. Sigue semver
 (`MAJOR.MINOR.PATCH`).
 
+## v0.40.0 (2026-12-15)
+
+### Planes con créditos en dólares (Pro/Max/Team y Pay as you go)
+
+Ollama dejó de medir el consumo en ventanas de sesión/semana para los planes
+nuevos: ahora todo se cobra contra créditos en USD. La app entiende los dos
+mundos y elige por las claves que manda la API, nunca por el plan que muestra la
+web.
+
+- **Saldo en USD**: la tarjeta principal muestra `consumo % del incluido`,
+  `$72.50 de $100.00`, los créditos comprados, cuándo se reinicia el período y
+  los tokens de 7 días (total y en caché). Esos tres datos son los que explican
+  por qué la cuenta sigue funcionando cuando el incluido llega a cero.
+- **Pay as you go ya no rompe la app**: con `allowance_usd = 0` (cuenta sin
+  incluidos) antes se lanzaba `UnsupportedUsageResponse` y quedabas en la
+  pantalla de configuración con una key perfecta. Ahora muestra el saldo
+  comprado sin inventar un porcentaje.
+- **Desglose por modelo ordenado por gasto**: `/api/usage` ya reporta `usage_usd`
+  por grupo. Un request a `deepseek-v4-pro` pesa 14 veces más que uno a
+  `deepseek-v4.1-flash`, así que repartir por cantidad de requests mentía. Si el
+  rango trae uso legacy (sin costo) se mantiene el reparto por requests.
+- **`remainder`**: los modelos fuera del top 10 de gasto se muestran como
+  "Otros" con su costo agregado, sin duplicarse con el agrupado de la UI.
+- **Errores que ahora dicen la verdad**: `402` = saldo/plan agotado (no key
+  rota), `403` = cloud deshabilitado o cuenta suspendida, y `429` respeta
+  `Retry-After` y avisa en cuántos segundos reintentar.
+- **Última lectura buena a salvo**: un fallo transitorio (cupo de la API,
+  5xx, red) ya no reemplaza la pantalla por el setup; se conserva lo último
+  leído y aparece un banner con el motivo.
+- **Widget y notificación** muestran saldo y período en cuentas de créditos en
+  vez de dos veces el mismo porcentaje bajo las etiquetas sesión/semana.
+- **Alertas sin duplicados**: en créditos hay un solo período (mensual), así que
+  se avisa una vez por umbral y la proyección usa ese período.
+
+Contrato verificado en vivo el 2026-12-15 (`docs/specs/16-planes-credito-usd.md`,
+Revisión 2): no hay endpoints nuevos (`/api/subscription`, `/api/credits`,
+`/api/plan` → 404) ni parámetros nuevos (`group_by` sólo acepta `model`). El
+nombre del plan no viaja por la API, así que la app no lo inventa.
+
 ## v0.39.0 (2026-12-15)
 
 ### Rendimiento medido, no prometido

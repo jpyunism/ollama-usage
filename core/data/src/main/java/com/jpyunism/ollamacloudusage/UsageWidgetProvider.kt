@@ -11,6 +11,7 @@ import android.view.View
 import android.widget.RemoteViews
 import org.json.JSONObject
 import java.time.Instant
+import java.time.format.DateTimeFormatter
 import kotlin.math.roundToInt
 
 /**
@@ -61,6 +62,13 @@ open class UsageWidgetProvider : AppWidgetProvider() {
                 put("plan", data.plan)
                 put("weeklyReset", data.weeklyResetAt?.toEpochMilli() ?: JSONObject.NULL)
                 put("sessionReset", data.sessionResetAt?.toEpochMilli() ?: JSONObject.NULL)
+                // Planes medidos en dólares (spec 16). Claves nuevas: las prefs
+                // viejas siguen leyéndose porque loadData las trata como opcionales.
+                put("credits", data.isCredits)
+                put("allowance", data.allowanceUsd ?: JSONObject.NULL)
+                put("balance", data.balanceUsd ?: JSONObject.NULL)
+                put("purchased", data.purchasedUsd ?: JSONObject.NULL)
+                put("periodUntil", data.periodUntil?.toEpochMilli() ?: JSONObject.NULL)
             }.toString()
             prefs(context).edit().putString(KEY_DATA, json).apply()
             // Copia de umbrales del semáforo desde las prefs de la app (no
@@ -95,10 +103,16 @@ open class UsageWidgetProvider : AppWidgetProvider() {
                 .forEach { id -> manager.updateAppWidget(id, compactViews) }
         }
 
+        /** Visible para los tests de instrumentación (round-trip de prefs). */
+        @androidx.annotation.VisibleForTesting
+        fun loadDataForTest(context: Context): UsageData? = loadData(context)
+
         private fun loadData(context: Context): UsageData? {
             val raw = prefs(context).getString(KEY_DATA, null) ?: return null
             return runCatching {
                 val o = JSONObject(raw)
+                fun usd(key: String): Double? =
+                    if (o.has(key) && !o.isNull(key)) o.getDouble(key) else null
                 UsageData(
                     sessionPercent = o.getDouble("session"),
                     weeklyPercent = o.getDouble("weekly"),
@@ -107,6 +121,11 @@ open class UsageWidgetProvider : AppWidgetProvider() {
                     sessionModels = emptyList(),
                     weeklyModels = emptyList(),
                     plan = o.optString("plan", ""),
+                    planKind = if (o.optBoolean("credits", false)) PlanKind.CREDITS else PlanKind.WINDOWS,
+                    allowanceUsd = usd("allowance"),
+                    balanceUsd = usd("balance"),
+                    purchasedUsd = usd("purchased"),
+                    periodUntil = o.optLong("periodUntil", -1).takeIf { it > 0 }?.let(Instant::ofEpochMilli),
                 )
             }.getOrNull()
         }
@@ -140,6 +159,12 @@ open class UsageWidgetProvider : AppWidgetProvider() {
             setProgressBar(activeId, 100, percent.roundToInt().coerceIn(0, 100), false)
         }
 
+        /** Fecha corta del período de créditos ("15 ene"). */
+        private fun widgetDate(at: Instant): String =
+            DateTimeFormatter.ofPattern("d MMM", java.util.Locale.getDefault())
+                .withZone(java.time.ZoneId.systemDefault())
+                .format(at)
+
         /** Oculta las tres barras (estado sin datos). */
         private fun RemoteViews.hideTrafficLight(greenId: Int, amberId: Int, redId: Int) {
             setViewVisibility(greenId, View.GONE)
@@ -171,6 +196,41 @@ open class UsageWidgetProvider : AppWidgetProvider() {
                     R.id.widget_progress_green,
                     R.id.widget_progress_amber,
                     R.id.widget_progress_red,
+                )
+            } else if (data.isCredits) {
+                // Cuenta en dólares: el widget muestra saldo del período en vez
+                // de las ventanas sesión/semana, que en este plan no existen.
+                val percent = data.creditsPercent
+                views.setTextViewText(
+                    R.id.widget_session,
+                    if (percent != null) {
+                        context.getString(R.string.widget_credits, formatUsd(data.balanceUsd ?: 0.0))
+                    } else {
+                        context.getString(R.string.credits_left_only, formatUsd(data.creditsLeftUsd ?: 0.0))
+                    },
+                )
+                val purchased = data.purchasedUsd?.takeIf { it > 0.0 }
+                views.setTextViewText(
+                    R.id.widget_week,
+                    purchased?.let { context.getString(R.string.widget_credits_purchased, formatUsd(it)) } ?: "",
+                )
+                views.setTextViewText(
+                    R.id.widget_plan,
+                    data.periodUntil?.let {
+                        context.getString(R.string.widget_credits_period, widgetDate(it))
+                    } ?: "",
+                )
+                views.setTextViewText(
+                    R.id.widget_session_reset,
+                    percent?.let { context.getString(R.string.percent_used, formatPercent(it)) } ?: "",
+                )
+                val (alertCredit, criticalCredit) = thresholds(context)
+                views.applyTrafficLight(
+                    R.id.widget_progress_green,
+                    R.id.widget_progress_amber,
+                    R.id.widget_progress_red,
+                    TrafficLight.paceColor(percent ?: 0.0, alertCredit, criticalCredit),
+                    percent ?: 0.0,
                 )
             } else {
                 views.setTextViewText(

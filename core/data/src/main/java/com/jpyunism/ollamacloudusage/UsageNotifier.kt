@@ -93,17 +93,45 @@ object UsageNotifier {
 
     /** Construye la notificación permanente (ongoing) con el consumo actual. */
     fun buildPersistent(context: Context, data: UsageData?): Notification {
-        val title = if (data != null) {
-            context.getString(R.string.persistent_title_weekly, formatPercent(data.weeklyPercent))
-        } else {
-            context.getString(R.string.persistent_title_updating)
+        // Las cuentas medidas en dólares no tienen ventanas sesión/semana: la
+        // notificación muestra saldo del período en vez de dos veces el mismo
+        // porcentaje (spec 16).
+        val credits = data?.isCredits == true
+        val creditsPercent = data?.creditsPercent
+        val title = when {
+            data == null -> context.getString(R.string.persistent_title_updating)
+            credits && creditsPercent != null ->
+                context.getString(R.string.persistent_title_credits, formatPercent(creditsPercent))
+            credits -> context.getString(R.string.credits_payg_title)
+            else -> context.getString(R.string.persistent_title_weekly, formatPercent(data.weeklyPercent))
         }
-        val text = if (data != null) {
-            context.getString(R.string.persistent_text_session, formatPercent(data.sessionPercent), data.plan)
-        } else {
-            context.getString(R.string.checking_usage)
+        val text = when {
+            data == null -> context.getString(R.string.checking_usage)
+            credits && creditsPercent != null -> context.getString(
+                R.string.credits_balance,
+                formatUsd(data.balanceUsd ?: 0.0),
+                formatUsd(data.allowanceUsd ?: 0.0),
+            )
+            credits -> context.getString(R.string.credits_left_only, formatUsd(data.creditsLeftUsd ?: 0.0))
+            else -> context.getString(R.string.persistent_text_session, formatPercent(data.sessionPercent), data.plan)
         }
-        val body = if (data != null) {
+        val body = if (data != null && credits) {
+            val locale = context.resources.configuration.locales[0]
+            val mode = resetDisplayMode(context)
+            buildString {
+                append(text)
+                data.purchasedUsd?.takeIf { it > 0.0 }?.let {
+                    append(" · " + context.getString(R.string.credits_purchased, formatUsd(it)))
+                }
+                formatReset(data.periodUntil, mode, strings = resetStrings(context), locale = locale)?.let {
+                    append(" · " + it)
+                }
+                val tokens = data.tokensTotal
+                if (tokens != null) {
+                    append(" · " + context.getString(R.string.credits_tokens, formatTokens(tokens), formatTokens(data.cachedInputTokens ?: 0L)))
+                }
+            }
+        } else if (data != null) {
             val time = Instant.ofEpochMilli(System.currentTimeMillis())
                 .atZone(ZoneId.systemDefault())
                 .format(DateTimeFormatter.ofPattern("HH:mm"))
@@ -134,10 +162,20 @@ object UsageNotifier {
             putString("android.ongoingActivityNoti.secondaryInfo", text)
             putString(
                 "android.ongoingActivityNoti.chipExpandedText",
-                if (data != null) context.getString(R.string.chip_weekly, formatPercent(data.weeklyPercent)) else "Ollama",
+                if (data != null) {
+                    context.getString(
+                        R.string.chip_weekly,
+                        formatPercent(if (credits) creditsPercent ?: 0.0 else data.weeklyPercent),
+                    )
+                } else {
+                    "Ollama"
+                },
             )
             if (data != null) {
-                putInt("android.ongoingActivityNoti.progress", data.weeklyPercent.toInt().coerceIn(0, 100))
+                putInt(
+                    "android.ongoingActivityNoti.progress",
+                    (if (credits) creditsPercent ?: 0.0 else data.weeklyPercent).toInt().coerceIn(0, 100),
+                )
                 putInt("android.ongoingActivityNoti.progressMax", 100)
                 putString("android.ongoingActivityNoti.nowbarPrimaryInfo", context.getString(R.string.chip_weekly, formatPercent(data.weeklyPercent)))
                 putString("android.ongoingActivityNoti.nowbarSecondaryInfo", context.getString(R.string.nowbar_session, formatPercent(data.sessionPercent)))
